@@ -33,7 +33,7 @@ def fetch_tile(key):
         return path.read_bytes()
     request = urllib.request.Request(
         f"https://tile.openstreetmap.org/{zoom}/{x}/{y}.png",
-        headers={"User-Agent": "VectorBench/0.1.2 (+https://github.com/Hyralex/VectorBench)"})
+        headers={"User-Agent": "VectorBench/0.2.1 (+https://github.com/Hyralex/VectorBench)"})
     try:
         with urllib.request.urlopen(request, timeout=4) as response:
             data = response.read(1048576)

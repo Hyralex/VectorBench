@@ -37,6 +37,15 @@ def main() -> None:
         processes = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True,
                                             creationflags=subprocess.CREATE_NO_WINDOW).lower()
         if '"flightsimulator.exe"' in processes or '"flightsimulator2024.exe"' in processes:
+            if args.gui:
+                import tkinter as tk
+                from tkinter import messagebox
+
+                root = tk.Tk()
+                root.withdraw()
+                messagebox.showerror("VectorBench server", "Close MSFS before launching VectorBench.", parent=root)
+                root.destroy()
+                return
             parser.error("Close MSFS before launching VectorBench.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:

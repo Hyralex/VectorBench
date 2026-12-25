@@ -7,7 +7,7 @@ import tkinter as tk
 from dataclasses import replace
 from tkinter import messagebox, ttk
 
-from .aircraft import Aircraft
+from .aircraft import Aircraft, MotionClock
 from .server import Diagnostics, start_server
 
 
@@ -26,8 +26,10 @@ class Panel:
         self.root = root
         self.aircraft = aircraft
         self.diagnostics = diagnostics
+        self.startup = replace(aircraft)
         self.initial = replace(aircraft)
-        self.running = False
+        self.loaded_preset = "Initial"
+        self.motion = MotionClock(aircraft)
         self.closed = False
         root.title("VectorBench | Aircraft simulator")
         root.geometry("1120x760")
@@ -91,7 +93,7 @@ class Panel:
         self.hint.pack(anchor="w", pady=(6,0))
         self.live = ttk.Label(left, font=("Consolas", 12), justify="left")
         self.live.pack(anchor="w", pady=10)
-        ttk.Label(left, text="Flat terrain  •  Zero wind / variation  •  IAS ≈ GS",
+        ttk.Label(left, text="Flat terrain  •  Zero wind / variation  •  IAS ≈ GS\nIndicated altitude ≈ MSL",
                   foreground="#a9c5d4").pack(anchor="w")
         controls = ttk.LabelFrame(body, text=" Aircraft controls ", padding=12)
         controls.pack(side="right", fill="y")
@@ -114,17 +116,19 @@ class Panel:
         ttk.Button(actions, text="Read live", command=self.load_fields).pack(side="left", padx=(6, 0))
         bar = ttk.Frame(outer)
         bar.pack(fill="x", pady=(12, 8))
-        self.preset = tk.StringVar(root, "Cruise")
-        ttk.Combobox(bar, textvariable=self.preset, values=("Parked", "Climb", "Cruise", "Final"),
+        self.preset = tk.StringVar(root, "Initial")
+        ttk.Combobox(bar, textvariable=self.preset, values=("Initial", "Parked", "Climb", "Cruise", "Final"),
                      state="readonly", width=10).pack(side="left")
         ttk.Button(bar, text="Load preset", command=self.load_preset).pack(side="left", padx=6)
         self.run_button = ttk.Button(bar, text="Run", style="Accent.TButton", command=self.toggle)
         self.run_button.pack(side="left")
         ttk.Button(bar, text="Reset aircraft", command=self.reset).pack(side="left", padx=6)
-        self.rate = tk.StringVar(root, "1")
+        self.rate = tk.StringVar(root, "1×")
         ttk.Label(bar, text="Motion speed").pack(side="left", padx=(12, 4))
-        ttk.Combobox(bar, textvariable=self.rate, values=("1", "2", "4"), state="readonly",
-                     width=4).pack(side="left")
+        rate_selector = ttk.Combobox(bar, textvariable=self.rate, values=("1×", "2×", "4×"), state="readonly",
+                                    width=4)
+        rate_selector.pack(side="left")
+        rate_selector.bind("<<ComboboxSelected>>", lambda _: self.motion.set_rate(int(self.rate.get()[0])))
         ttk.Button(bar, text="Diagnostics", command=self.show_diagnostics).pack(side="right")
         self.status = ttk.Label(outer, foreground="#a9c5d4")
         self.status.pack(anchor="w")
@@ -144,6 +148,7 @@ class Panel:
         self.mode.configure(text="Range rings" if self.map.online else "Show map")
 
     def place(self, lat, lon):
+        self.motion.tick()
         self.aircraft.apply(replace(self.aircraft, latitude=lat, longitude=lon))
         self.map.follow()
         self.map.track.clear()
@@ -154,8 +159,11 @@ class Panel:
         self.canvas.focus_set()
 
     def close(self):
-        self.map.pool.shutdown(wait=False, cancel_futures=True)
+        if self.closed:
+            return
         self.closed = True
+        self.root.withdraw()
+        self.map.pool.shutdown(wait=False, cancel_futures=True)
 
     def load_fields(self):
         for name, _, converter in FIELDS:
@@ -172,6 +180,7 @@ class Panel:
             values = {name: converter(self.entries[name].get()) for name, _, converter in FIELDS
                       if self.entries[name].get() != self.baseline[name]}
             values.update({name: var.get() for name, var in self.switches.items()})
+            self.motion.tick()
             self.aircraft.apply(replace(self.aircraft, **values))
         except ValueError as exc:
             messagebox.showerror("Invalid aircraft state", str(exc), parent=self.root)
@@ -182,15 +191,17 @@ class Panel:
         self.load_fields()
 
     def toggle(self):
-        self.running = not self.running
-        self.run_button.configure(text="Hold" if self.running else "Run")
+        self.motion.set_running(not self.motion.running)
+        self.run_button.configure(text="Hold" if self.motion.running else "Run")
 
     def load_preset(self):
-        self.initial = Aircraft.preset(self.preset.get())
+        name = self.preset.get()
+        self.initial = replace(self.startup) if name == "Initial" else Aircraft.preset(name)
+        self.loaded_preset = name
         self.reset()
 
     def reset(self):
-        self.running = False
+        self.motion.set_running(False)
         self.run_button.configure(text="Run")
         self.aircraft.apply(self.initial)
         self.map.follow()
@@ -211,7 +222,7 @@ class Panel:
         a = self.aircraft
         now = time.monotonic()
         state = "GROUND" if a.altitude == a.field_elevation else "AIRBORNE"
-        self.title.configure(text=f"{a.callsign}    /    {state}    /    {'RUNNING' if self.running else 'HELD'}")
+        self.title.configure(text=f"{a.callsign}    /    {state}    /    {'RUNNING' if self.motion.running else 'HELD'}")
         self.follow.state(["disabled"] if self.map.center is None else ["!disabled"])
         self.hint.configure(text="Drag to pan   ·   Scroll to zoom   ·   Right-click to move aircraft"
                             if self.map.online else "North up   ·   Range rings every 2 NM")
@@ -221,7 +232,7 @@ class Panel:
         names = ", ".join(self.diagnostics.clients.values()) or "Waiting for client"
         poll = self.diagnostics.last_poll
         age = f"{now-poll:.1f}s ago" if poll is not None and self.diagnostics.clients else "—"
-        self.status.configure(text=f"{names}  •  Last poll {age}  •  "
+        self.status.configure(text=f"{names}  •  Last poll {age}  •  Preset {self.loaded_preset}  •  "
                                    f"{len(self.diagnostics.unsupported)} unsupported calls  •  "
                                    f"{len(self.diagnostics.defaults)} defaults")
         self.map.draw(a)
@@ -236,17 +247,16 @@ async def run_panel(aircraft: Aircraft, port: int) -> None:
         messagebox.showerror("VectorBench server", str(exc), parent=root)
         root.destroy()
         return
-    panel = Panel(root, aircraft, diagnostics, port)
     try:
         async with server:
-            previous = time.monotonic()
-            while not panel.closed:
-                now = time.monotonic()
-                if panel.running:
-                    aircraft.advance((now - previous) * int(panel.rate.get()))
-                previous = now
-                panel.render()
-                root.update()
-                await asyncio.sleep(0.05)
+            panel = Panel(root, aircraft, diagnostics, port)
+            try:
+                while not panel.closed:
+                    panel.motion.tick()
+                    panel.render()
+                    root.update()
+                    await asyncio.sleep(0.05)
+            finally:
+                panel.close()
     finally:
         root.destroy()

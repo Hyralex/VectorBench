@@ -2,7 +2,7 @@
 
 A standalone SimConnect test server for flight simulation applications.
 
-**Development status:** Phase 2 aircraft control panel. The protocol currently supports a limited set of telemetry requests, with synthetic values and empty facility and traffic lists. See [specification](SPECIFICATION.md).
+**Development status:** Phase 2 aircraft control panel (v0.2.1). The protocol currently supports a limited set of telemetry requests, with synthetic values and empty facility and traffic lists. See [specification](SPECIFICATION.md).
 
 ## Run
 
@@ -15,7 +15,9 @@ python -m vectorbench --gui
 
 In LocalTC Settings, select **MSFS 2020 or 2024** from the Simulator dropdown and restart LocalTC. Use a test profile with its built-in connection. VectorBench listens on loopback port 500. Close other SimConnect clients before testing.
 
-Choose a preset or edit the aircraft controls and press Apply. The aircraft starts held, with telemetry still available to LocalTC. Run advances position and altitude, Hold freezes movement, and Reset aircraft restores the selected preset. Read live copies the current flight values into the editable controls. The motion speed selector accelerates aircraft movement only.
+Close the VectorBench window to stop the server. Connected clients receive a SimConnect quit message and their connections close automatically.
+
+Choose Parked, Climb, Cruise or Final and press Load preset, or edit the aircraft controls and press Apply. The aircraft starts held, with telemetry still available to LocalTC. Run advances position and altitude, Hold freezes movement, and Reset aircraft restores the last loaded preset (shown in the status bar). Initial restores the startup position. Read live copies the current flight values into the editable controls. The 1×, 2× and 4× motion speed selector accelerates aircraft movement only. The flight model assumes flat terrain, zero wind and magnetic variation, IAS equal to groundspeed and indicated altitude equal to MSL.
 
 Drag to pan and scroll to zoom around the pointer. Follow returns to the aircraft. The +/− buttons zoom around the center. Right-click a destination and select **Move aircraft here** to relocate immediately and resume following. Escape dismisses the menu. The move preserves altitude, motion and pending edits to other fields. Range rings switches to the offline view.
 
@@ -34,15 +36,16 @@ No third-party runtime dependencies are required. Airport facilities, bidirectio
 
 ## LocalTC compatibility
 
-The optional `tests/check_localtc.py` script uses LocalTC's own live bridge and TCP client on an isolated port. Run it with LocalTC's Python environment and its development source directory on PYTHONPATH. The check verifies the aircraft identity and changes to coordinates, altitude, heading, speed, COM1 and squawk.
+The optional `tests/check_localtc.py` script uses LocalTC's own live bridge and TCP client on an isolated port. Run it with LocalTC's Python environment and its development source directory on PYTHONPATH. The check verifies aircraft identity and changes to coordinates, altitude, heading, speed, COM1 and squawk, then verifies held telemetry, reset and reconnect. Pass `--hold-seconds 60` for an extended check. With MSFS and other SimConnect clients closed and port 500 free, pass `--default-discovery` to exercise the built-in client's endpoint discovery.
 
-This is a bridge-level check. The Tk controls and packaged executable startup have also been smoke-tested on Windows. Default port discovery, extended sessions and reconnect acceptance tests remain pending.
+This is a bridge-level check, performed without starting the LocalTC application or MSFS. It does not exercise the full ATC application session.
 
 ## Build a Windows ZIP
 
 Install PyInstaller into a Windows Python environment with Tkinter, then run:
 
 ```powershell
-python -m PyInstaller --noconfirm --windowed --name VectorBench --paths src src/vectorbench/desktop.py
-Compress-Archive -Path dist/VectorBench -DestinationPath dist/VectorBench-0.1.2-win64.zip -Force
+python -m PyInstaller --noconfirm --distpath dist/v0.2.1 --workpath build/v0.2.1 VectorBench.spec
+Copy-Item README.md,SPECIFICATION.md,LICENSE -Destination dist/v0.2.1/VectorBench
+Compress-Archive -Path dist/v0.2.1/VectorBench -DestinationPath dist/VectorBench-0.2.1-win64.zip -Force
 ```

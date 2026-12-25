@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from vectorbench.aircraft import Aircraft
-from vectorbench.server import start_server
+from vectorbench.server import Diagnostics, start_server
 
 
 def packet(call, body):
@@ -16,6 +16,45 @@ async def receive(reader):
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_disconnects_active_and_unopened_clients(self):
+        diagnostics = Diagnostics()
+        server = await start_server(Aircraft(), 0, diagnostics)
+        port = server.sockets[0].getsockname()[1]
+        clients = []
+        try:
+            async with asyncio.timeout(3):
+                async with server:
+                    for name in (b"First", b"Second"):
+                        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                        clients.append((reader, writer))
+                        writer.write(packet(1, name))
+                        self.assertEqual((await receive(reader))[0], 2)
+                        definition = struct.pack("<I256s256sIfI", 1, b"PLANE ALTITUDE", b"feet", 4, 0, 0)
+                        request = packet(14, struct.pack("<8I", 8, 1, 0, 4, 0, 0, 0, 0))
+                        writer.write(packet(12, definition) + request)
+                        self.assertEqual((await receive(reader))[0], 8)
+
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    clients.append((reader, writer))
+                    writer.write(packet(1, b"Incomplete")[:5])
+                    await writer.drain()
+                    self.assertEqual(len(diagnostics.clients), 2)
+
+                for reader, _ in clients[:2]:
+                    self.assertEqual(await receive(reader), (3, b""))
+                    self.assertEqual(await reader.read(), b"")
+                self.assertEqual(await clients[2][0].read(), b"")
+                self.assertEqual(diagnostics.clients, {})
+                self.assertEqual(server.sessions, {})
+                self.assertFalse(server.sockets)
+        finally:
+            for _, writer in clients:
+                writer.close()
+                await writer.wait_closed()
+        restarted = await start_server(Aircraft(), port)
+        async with restarted:
+            self.assertEqual(restarted.sockets[0].getsockname()[1], port)
+
     async def test_handshake_and_changing_altitude(self):
         aircraft = Aircraft()
         server = await start_server(aircraft, 0)

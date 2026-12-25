@@ -2,10 +2,33 @@ import math
 import unittest
 from dataclasses import replace
 
-from vectorbench.aircraft import Aircraft
+from vectorbench.aircraft import Aircraft, MotionClock
 
 
 class AircraftTests(unittest.TestCase):
+    def test_motion_clock_hold_and_speed_changes(self):
+        aircraft = Aircraft(latitude=0, longitude=0, speed=120, heading=90, climb_rate=600)
+        now = 0
+        motion = MotionClock(aircraft, clock=lambda: now)
+        now = 10
+        motion.set_running(True)
+        now = 30
+        motion.set_rate(2)
+        now = 40
+        motion.set_rate(4)
+        now = 45
+        motion.set_running(False)
+        self.assertAlmostEqual(aircraft.altitude, 2600)
+        self.assertAlmostEqual(math.radians(aircraft.longitude) * 3440.065, 2, places=5)
+        held = replace(aircraft)
+        now = 90
+        motion.tick()
+        self.assertEqual(aircraft, held)
+        motion.set_running(True)
+        now = 91
+        motion.tick()
+        self.assertAlmostEqual(aircraft.altitude, 2640)
+
     def test_motion(self):
         aircraft = Aircraft(latitude=0, longitude=0, speed=120, heading=90, climb_rate=600)
         aircraft.advance(60)

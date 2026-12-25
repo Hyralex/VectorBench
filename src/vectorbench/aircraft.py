@@ -1,7 +1,8 @@
-"""Synthetic aircraft state and flat-earth flight controls."""
+"""Synthetic aircraft state, flat terrain and elapsed-time motion controls."""
 
 from dataclasses import dataclass, fields
 import math
+import time
 
 
 @dataclass
@@ -117,3 +118,26 @@ class Aircraft:
             "FUEL TOTAL QUANTITY WEIGHT": 200,
             "G FORCE": 1,
         }
+
+
+class MotionClock:
+    def __init__(self, aircraft: Aircraft, clock=time.monotonic):
+        self.aircraft = aircraft
+        self.clock = clock
+        self.previous = clock()
+        self.running = False
+        self.rate = 1
+
+    def tick(self) -> None:
+        now = self.clock()
+        if self.running:
+            self.aircraft.advance((now - self.previous) * self.rate)
+        self.previous = now
+
+    def set_running(self, running: bool) -> None:
+        self.tick()
+        self.running = running
+
+    def set_rate(self, rate: int) -> None:
+        self.tick()
+        self.rate = rate

@@ -56,6 +56,17 @@ class Session:
     def send(self, kind: int, body: bytes) -> None:
         self.writer.write(reply(kind, body))
 
+    def disconnect(self) -> None:
+        if self.writer.is_closing():
+            return
+        try:
+            if id(self) in self.diagnostics.clients:
+                self.send(3, b"")  # SIMCONNECT_RECV_ID_QUIT
+        except ConnectionError:
+            pass
+        finally:
+            self.writer.close()
+
     def data(self, request: int, sub: Subscription) -> None:
         fields = self.definitions[sub.definition]
         values = self.aircraft.values()
@@ -82,6 +93,8 @@ class Session:
     def handle(self, call: int, body: bytes) -> None:
         if call == 1:
             name = decode_string(body[:256])
+            if not self.diagnostics.clients:
+                self.diagnostics.last_poll = None
             self.diagnostics.clients[id(self)] = name
             LOG.info("Simulated connection from %s", name)
             self.send(2, struct.pack("<256s10I", b"KittyHawk", 11, 0, 0, 0, 11, 0, 0, 0, 0, 0))
@@ -105,6 +118,7 @@ class Session:
                 self.subscriptions.pop(request, None)
                 return
             if object_id != 0 or flags & 2 or origin or interval or limit:
+                self.diagnostics.unsupported.add("Object request options")
                 self.warn("Unsupported object request options")
                 return
             sub = Subscription(definition, object_id, period, bool(flags & 1))
@@ -131,22 +145,25 @@ class Session:
     async def periodic(self) -> None:
         while True:
             await asyncio.sleep(1)
+            if self.writer.is_closing():
+                return
             for request, sub in self.subscriptions.items():
                 self.data(request, sub)
             await self.writer.drain()
 
 
-async def serve_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, aircraft: Aircraft,
-                       diagnostics: Diagnostics) -> None:
-    session = Session(aircraft, writer, diagnostics)
+async def serve_client(reader: asyncio.StreamReader, session: Session) -> None:
+    writer = session.writer
     periodic = asyncio.create_task(session.periodic())
     try:
-        while True:
+        while not writer.is_closing():
             header = await reader.readexactly(16)
             size, version, call, _ = struct.unpack("<4I", header)
             if not 16 <= size <= 1 << 20 or version != 6 or call >> 28 != 15:
                 raise ValueError("Invalid SimConnect header")
             body = await reader.readexactly(size - 16)
+            if writer.is_closing():
+                break
             session.handle(call & 0x0FFFFFFF, body)
             await writer.drain()
     except (asyncio.IncompleteReadError, ConnectionError):
@@ -154,15 +171,64 @@ async def serve_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
     except (ValueError, struct.error) as exc:
         LOG.warning("Invalid client request: %s", exc)
     finally:
-        diagnostics.clients.pop(id(session), None)
+        session.diagnostics.clients.pop(id(session), None)
         periodic.cancel()
         await asyncio.gather(periodic, return_exceptions=True)
         writer.close()
-        await writer.wait_closed()
+        try:
+            await writer.wait_closed()
+        except ConnectionError:
+            pass
 
 
-async def start_server(aircraft: Aircraft, port: int = 500, diagnostics: Diagnostics | None = None) -> asyncio.Server:
-    diagnostics = diagnostics or Diagnostics()
-    return await asyncio.start_server(
-        lambda reader, writer: serve_client(reader, writer, aircraft, diagnostics), "127.0.0.1", port
-    )
+class AircraftServer:
+    """Own the listener and every client for the lifetime of the server context."""
+
+    def __init__(self, aircraft: Aircraft, diagnostics: Diagnostics):
+        self.aircraft = aircraft
+        self.diagnostics = diagnostics
+        self.listener: asyncio.Server
+        self.sessions: dict[asyncio.Task, Session] = {}
+        self.closing = False
+
+    @property
+    def sockets(self):
+        return self.listener.sockets
+
+    def connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self.closing:
+            writer.transport.abort()
+            return
+        session = Session(self.aircraft, writer, self.diagnostics)
+        task = asyncio.create_task(serve_client(reader, session))
+        self.sessions[task] = session
+        task.add_done_callback(self.client_done)
+
+    def client_done(self, task: asyncio.Task) -> None:
+        self.sessions.pop(task, None)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            LOG.error("Client handler failed", exc_info=error)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        self.closing = True
+        self.listener.close()
+        sessions = self.sessions.copy()
+        for task, session in sessions.items():
+            session.disconnect()
+            task.cancel()
+        if sessions:
+            _, pending = await asyncio.wait(sessions, timeout=2)
+            for task in pending:
+                sessions[task].writer.transport.abort()
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self.listener.wait_closed()
+
+
+async def start_server(aircraft: Aircraft, port: int = 500, diagnostics: Diagnostics | None = None) -> AircraftServer:
+    server = AircraftServer(aircraft, diagnostics or Diagnostics())
+    server.listener = await asyncio.start_server(server.connect, "127.0.0.1", port)
+    return server
