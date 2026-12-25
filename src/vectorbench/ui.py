@@ -79,6 +79,8 @@ class Panel:
         self.map = MovingMap(self.canvas, self.place)
         self.mode = ttk.Button(tools, text="Range rings", command=self.change_view)
         self.mode.pack(side="right")
+        self.follow = ttk.Button(tools, text="Follow", command=self.map.follow, width=7)
+        self.follow.pack(side="right", padx=(0,5))
         for label, step in (("+",1),("−",-1)):
             ttk.Button(tools, text=label, width=2, command=lambda n=step: self.map.scale(n)).pack(
                 side="right", padx=(0,5))
@@ -133,6 +135,7 @@ class Panel:
                      controls.winfo_reqheight()+header.winfo_reqheight()+bar.winfo_reqheight()+100)
 
     def change_view(self):
+        self.map.follow()
         self.map.online = not self.map.online
         if not self.map.online:
             for task in self.map.pending.values():
@@ -141,10 +144,14 @@ class Panel:
         self.mode.configure(text="Range rings" if self.map.online else "Show map")
 
     def place(self, lat, lon):
+        self.aircraft.apply(replace(self.aircraft, latitude=lat, longitude=lon))
+        self.map.follow()
+        self.map.track.clear()
         for name, value in (("latitude", lat), ("longitude", lon)):
             self.entries[name].delete(0, "end")
             self.entries[name].insert(0, f"{value:.6f}")
-        self.entries["latitude"].focus_set()
+            self.baseline[name] = self.entries[name].get()
+        self.canvas.focus_set()
 
     def close(self):
         self.map.pool.shutdown(wait=False, cancel_futures=True)
@@ -170,6 +177,7 @@ class Panel:
             messagebox.showerror("Invalid aircraft state", str(exc), parent=self.root)
             return
         if "latitude" in values or "longitude" in values:
+            self.map.follow()
             self.map.track.clear()
         self.load_fields()
 
@@ -185,6 +193,7 @@ class Panel:
         self.running = False
         self.run_button.configure(text="Run")
         self.aircraft.apply(self.initial)
+        self.map.follow()
         self.load_fields()
         self.map.track.clear()
 
@@ -203,7 +212,8 @@ class Panel:
         now = time.monotonic()
         state = "GROUND" if a.altitude == a.field_elevation else "AIRBORNE"
         self.title.configure(text=f"{a.callsign}    /    {state}    /    {'RUNNING' if self.running else 'HELD'}")
-        self.hint.configure(text="Right-click to set coordinates, then Apply   ·   Scroll to zoom"
+        self.follow.state(["disabled"] if self.map.center is None else ["!disabled"])
+        self.hint.configure(text="Drag to pan   ·   Scroll to zoom   ·   Right-click to move aircraft"
                             if self.map.online else "North up   ·   Range rings every 2 NM")
         self.live.configure(text=f"{a.latitude:.6f}°  {a.longitude:.6f}°\n"
                                  f"{a.altitude:,.0f} ft MSL  |  {a.altitude-a.field_elevation:,.0f} ft AGL\n"

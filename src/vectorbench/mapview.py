@@ -4,6 +4,7 @@ import math
 import os
 import time
 import tkinter as tk
+from tkinter import ttk
 import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,12 @@ def pixels(lat, lon, size):
     return (lon + 180) / 360 * size, (1 - y / math.pi) / 2 * size
 
 
+def coordinates(x, y, size):
+    fraction = max(0, min(1, y / size))
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * fraction))))
+    return lat, (x / size * 360) % 360 - 180
+
+
 def fetch_tile(key):
     zoom, x, y = key
     path = CACHE / str(zoom) / str(x) / f"{y}.png"
@@ -26,7 +33,7 @@ def fetch_tile(key):
         return path.read_bytes()
     request = urllib.request.Request(
         f"https://tile.openstreetmap.org/{zoom}/{x}/{y}.png",
-        headers={"User-Agent": "VectorBench/0.1.1 (+https://github.com/Hyralex/VectorBench)"})
+        headers={"User-Agent": "VectorBench/0.1.2 (+https://github.com/Hyralex/VectorBench)"})
     try:
         with urllib.request.urlopen(request, timeout=4) as response:
             data = response.read(1048576)
@@ -59,18 +66,74 @@ class MovingMap:
         self.view = None
         self.track = []
         self.last_track = 0
-        canvas.bind("<MouseWheel>", lambda e: self.scale(1 if e.delta > 0 else -1))
+        self.center = None
+        self.drag = None
+        self.menu = ttk.Frame(canvas, padding=6)
+        self.location = ttk.Label(self.menu, padding=5)
+        self.location.pack()
+        self.move = ttk.Button(self.menu, text="Move aircraft here", style="Accent.TButton")
+        self.move.pack(fill="x")
+        canvas.bind("<MouseWheel>", lambda e: self.scale(1 if e.delta > 0 else -1, e))
+        canvas.bind("<Button-1>", self.begin_drag)
+        canvas.bind("<B1-Motion>", self.pan)
+        canvas.bind("<ButtonRelease-1>", self.end_drag)
+        canvas.winfo_toplevel().bind("<Escape>", lambda e: self.menu.place_forget(), add="+")
+        canvas.winfo_toplevel().bind("<ButtonPress-1>", self.dismiss, add="+")
         canvas.bind("<Button-3>", self.pick)
         canvas.tag_bind("credit", "<Button-1>", lambda e: webbrowser.open("https://www.openstreetmap.org/copyright"))
 
-    def scale(self, step):
-        self.zoom = max(3, min(17, self.zoom + step))
+    def dismiss(self, event):
+        if event.widget != self.move:
+            self.menu.place_forget()
+
+    def follow(self):
+        self.menu.place_forget()
+        self.center = None
+        self.end_drag()
+
+    def begin_drag(self, event):
+        if self.view and "credit" not in self.canvas.gettags("current"):
+            self.drag = event.x, event.y, self.view
+            self.canvas.configure(cursor="fleur")
+
+    def end_drag(self, event=None):
+        self.drag = None
+        self.canvas.configure(cursor="")
+
+    def pan(self, event):
+        if self.drag:
+            x, y, (left, top, size) = self.drag
+            self.center = coordinates(left + self.canvas.winfo_width()/2 + x - event.x,
+                                      top + self.canvas.winfo_height()/2 + y - event.y, size)
+
+    def scale(self, step, event=None):
+        zoom = max(3, min(17, self.zoom + step))
+        if not self.view or zoom == self.zoom:
+            return
+        self.menu.place_forget()
+        self.end_drag()
+        if event:
+            left, top, size = self.view
+            factor = (256 << zoom) / size
+            cx = (left + event.x) * factor + self.canvas.winfo_width()/2 - event.x
+            cy = (top + event.y) * factor + self.canvas.winfo_height()/2 - event.y
+            self.center = coordinates(cx, cy, 256 << zoom)
+        self.zoom = zoom
 
     def pick(self, event):
-        if self.view:
-            x, y, size = self.view
-            lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + event.y) / size))))
-            self.place(lat, ((x + event.x) / size * 360) % 360 - 180)
+        if not self.view:
+            return
+        left, top, size = self.view
+        if not 0 <= top + event.y <= size:
+            return
+        lat, lon = coordinates(left + event.x, top + event.y, size)
+        self.location.configure(text=f"{lat:.5f}°, {lon:.5f}°")
+        self.move.configure(command=lambda: self.place(lat, lon))
+        self.menu.update_idletasks()
+        x = min(event.x, self.canvas.winfo_width() - self.menu.winfo_reqwidth())
+        y = min(event.y, self.canvas.winfo_height() - self.menu.winfo_reqheight())
+        self.menu.place(x=max(0, x), y=max(0, y))
+        self.move.focus_set()
 
     def tiles(self, left, top, w, h, now):
         count = 1 << self.zoom
@@ -108,7 +171,7 @@ class MovingMap:
         c.delete("all")
         x, y = w / 2, h / 2
         size = 256 << self.zoom
-        cx, cy = pixels(a.latitude, a.longitude, size)
+        cx, cy = pixels(*(self.center or (a.latitude, a.longitude)), size)
         mapped = self.online and abs(a.latitude) <= MAX_LAT
         self.view = (cx-x, cy-y, size) if mapped else None
         message = ""
@@ -143,6 +206,10 @@ class MovingMap:
                 scale = min(w, h) / 13 * 60
                 points.extend((x + ((lon-a.longitude+180) % 360-180)*scale*math.cos(math.radians(a.latitude)),
                                y - (lat-a.latitude)*scale))
+        if mapped:
+            ax, ay = pixels(a.latitude, a.longitude, size)
+            x += (ax-cx+size/2) % size - size/2
+            y += ay-cy
         if points:
             c.create_line(*points, x, y, fill="#086faf", width=4)
             c.create_line(*points, x, y, fill="#56ecff", width=2)
