@@ -8,6 +8,9 @@ from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from .aircraft import Aircraft, MotionClock
+from .airport import coordinates, ELEVATION
+from .airportview import AirportWindow
+from .exercises import ExerciseClock
 from .server import Diagnostics, start_server
 
 
@@ -30,6 +33,9 @@ class Panel:
         self.initial = replace(aircraft)
         self.loaded_preset = "Initial"
         self.motion = MotionClock(aircraft)
+        self.exercise = None
+        self.airport_window = None
+        self.radio_values = None
         self.closed = False
         root.title("VectorBench | Aircraft simulator")
         root.geometry("1120x760")
@@ -86,6 +92,7 @@ class Panel:
         for label, step in (("+",1),("−",-1)):
             ttk.Button(tools, text=label, width=2, command=lambda n=step: self.map.scale(n)).pack(
                 side="right", padx=(0,5))
+        ttk.Button(tools, text="KPAE / Exercises", command=self.show_airport).pack(side="left", padx=(0, 8))
         self.title = ttk.Label(tools, foreground=accent, font=("Segoe UI",11,"bold"))
         self.title.pack(side="left")
         self.canvas.pack(fill="both", expand=True)
@@ -93,6 +100,8 @@ class Panel:
         self.hint.pack(anchor="w", pady=(6,0))
         self.live = ttk.Label(left, font=("Consolas", 12), justify="left")
         self.live.pack(anchor="w", pady=10)
+        self.radio_status = ttk.Label(left, foreground="#5de5c5", wraplength=535)
+        self.radio_status.pack(anchor="w", pady=(0, 8))
         ttk.Label(left, text="Flat terrain  •  Zero wind / variation  •  IAS ≈ GS\nIndicated altitude ≈ MSL",
                   foreground="#a9c5d4").pack(anchor="w")
         controls = ttk.LabelFrame(body, text=" Aircraft controls ", padding=12)
@@ -128,7 +137,8 @@ class Panel:
         rate_selector = ttk.Combobox(bar, textvariable=self.rate, values=("1×", "2×", "4×"), state="readonly",
                                     width=4)
         rate_selector.pack(side="left")
-        rate_selector.bind("<<ComboboxSelected>>", lambda _: self.motion.set_rate(int(self.rate.get()[0])))
+        rate_selector.bind("<<ComboboxSelected>>", lambda _: self.change_rate())
+        self.rate_selector = rate_selector
         ttk.Button(bar, text="Diagnostics", command=self.show_diagnostics).pack(side="right")
         self.status = ttk.Label(outer, foreground="#a9c5d4")
         self.status.pack(anchor="w")
@@ -147,7 +157,75 @@ class Panel:
             self.map.pending.clear()
         self.mode.configure(text="Range rings" if self.map.online else "Show map")
 
+    def change_rate(self):
+        if self.exercise is not None:
+            self.rate.set("1×")
+        else:
+            self.motion.set_rate(int(self.rate.get()[0]))
+
+    def show_airport(self):
+        if self.airport_window is None:
+            self.airport_window = AirportWindow(self)
+        else:
+            self.airport_window.window.lift()
+
+    def tune(self, frequency):
+        self.aircraft.apply(replace(self.aircraft, com1=frequency))
+        self.refresh_radios(force="com1")
+
+    def airport_place(self, along, right):
+        self.leave_exercise()
+        self.motion.set_running(False)
+        self.run_button.configure(text="Run")
+        lat, lon = coordinates(along, right)
+        self.aircraft.apply(replace(self.aircraft, latitude=lat, longitude=lon,
+                                    altitude=ELEVATION, field_elevation=ELEVATION,
+                                    speed=0, climb_rate=0, parking_brake=True))
+        self.map.follow()
+        self.map.track.clear()
+        self.load_fields()
+
+    def load_exercise(self, exercise):
+        self.motion.set_running(False)
+        self.exercise = ExerciseClock(exercise, self.aircraft)
+        self.loaded_preset = exercise.name
+        self.initial = replace(self.aircraft)
+        self.rate.set("1×")
+        self.rate_selector.state(["disabled"])
+        self.motion.set_rate(1)
+        self.reset()
+
+    def leave_exercise(self):
+        if self.exercise is not None:
+            self.exercise = None
+            self.rate_selector.state(["!disabled"])
+            self.run_button.configure(text="Run")
+            self.load_fields()
+
+    def tick(self):
+        now = self.motion.clock()
+        if self.exercise is None:
+            self.motion.tick()
+        else:
+            self.exercise.advance(now - self.motion.previous)
+            self.motion.previous = now
+            if self.exercise.complete:
+                self.run_button.configure(text="Run")
+
+    def refresh_radios(self, force=None):
+        values = (self.aircraft.com1, self.aircraft.com2, self.aircraft.squawk)
+        if values == self.radio_values and not force:
+            return
+        self.radio_values = values
+        for name, value in zip(("com1", "com2", "squawk"), values):
+            entry = self.entries[name]
+            if name == force or entry.get() == self.baseline[name]:
+                entry.delete(0, "end")
+                entry.insert(0, str(value))
+                self.baseline[name] = entry.get()
+
     def place(self, lat, lon):
+        self.leave_exercise()
         self.motion.tick()
         self.aircraft.apply(replace(self.aircraft, latitude=lat, longitude=lon))
         self.map.follow()
@@ -172,6 +250,7 @@ class Panel:
             entry.delete(0, "end")
             entry.insert(0, f"{value:.6f}".rstrip("0").rstrip(".") if converter is float else str(value))
         self.baseline = {name: entry.get() for name, entry in self.entries.items()}
+        self.switch_baseline = {name: getattr(self.aircraft, name) for name in self.switches}
         for name, var in self.switches.items():
             var.set(getattr(self.aircraft, name))
 
@@ -179,9 +258,12 @@ class Panel:
         try:
             values = {name: converter(self.entries[name].get()) for name, _, converter in FIELDS
                       if self.entries[name].get() != self.baseline[name]}
-            values.update({name: var.get() for name, var in self.switches.items()})
+            values.update({name: var.get() for name, var in self.switches.items()
+                           if var.get() != self.switch_baseline[name]})
             self.motion.tick()
             self.aircraft.apply(replace(self.aircraft, **values))
+            if self.exercise is not None and any(name not in ("com1", "com2", "squawk") for name in values):
+                self.leave_exercise()
         except ValueError as exc:
             messagebox.showerror("Invalid aircraft state", str(exc), parent=self.root)
             return
@@ -191,10 +273,18 @@ class Panel:
         self.load_fields()
 
     def toggle(self):
+        if self.exercise is not None:
+            if self.exercise.complete:
+                return
+            self.tick()
+            self.exercise.running = not self.exercise.running and not self.exercise.complete
+            self.run_button.configure(text="Hold" if self.exercise.running else "Run")
+            return
         self.motion.set_running(not self.motion.running)
         self.run_button.configure(text="Hold" if self.motion.running else "Run")
 
     def load_preset(self):
+        self.leave_exercise()
         name = self.preset.get()
         self.initial = replace(self.startup) if name == "Initial" else Aircraft.preset(name)
         self.loaded_preset = name
@@ -203,7 +293,10 @@ class Panel:
     def reset(self):
         self.motion.set_running(False)
         self.run_button.configure(text="Run")
-        self.aircraft.apply(self.initial)
+        if self.exercise is not None:
+            self.exercise.reset()
+        else:
+            self.aircraft.apply(self.initial)
         self.map.follow()
         self.load_fields()
         self.map.track.clear()
@@ -222,7 +315,7 @@ class Panel:
         a = self.aircraft
         now = time.monotonic()
         state = "GROUND" if a.altitude == a.field_elevation else "AIRBORNE"
-        self.title.configure(text=f"{a.callsign}    /    {state}    /    {'RUNNING' if self.motion.running else 'HELD'}")
+        self.title.configure(text=f"{a.callsign}    /    {state}    /    {'RUNNING' if (self.exercise.running if self.exercise else self.motion.running) else 'HELD'}")
         self.follow.state(["disabled"] if self.map.center is None else ["!disabled"])
         self.hint.configure(text="Drag to pan   ·   Scroll to zoom   ·   Right-click to move aircraft"
                             if self.map.online else "North up   ·   Range rings every 2 NM")
@@ -235,6 +328,11 @@ class Panel:
         self.status.configure(text=f"{names}  •  Last poll {age}  •  Preset {self.loaded_preset}  •  "
                                    f"{len(self.diagnostics.unsupported)} unsupported calls  •  "
                                    f"{len(self.diagnostics.defaults)} defaults")
+        self.refresh_radios()
+        self.radio_status.configure(text=f"COM1 {a.com1:.3f}  ·  COM2 {a.com2:.3f}  ·  XPDR {a.squawk} (mode {a.xpdr_mode})\n"
+                                         f"Last client command: {self.diagnostics.last_command}")
+        if self.airport_window is not None:
+            self.airport_window.render()
         self.map.draw(a)
 
 
@@ -252,7 +350,7 @@ async def run_panel(aircraft: Aircraft, port: int) -> None:
             panel = Panel(root, aircraft, diagnostics, port)
             try:
                 while not panel.closed:
-                    panel.motion.tick()
+                    panel.tick()
                     panel.render()
                     root.update()
                     await asyncio.sleep(0.05)

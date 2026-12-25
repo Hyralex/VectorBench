@@ -4,6 +4,8 @@ from dataclasses import dataclass, fields
 import math
 import time
 
+from .airport import ELEVATION, LENGTH, WIDTH, FREQUENCIES, local_position
+
 
 @dataclass
 class Aircraft:
@@ -18,6 +20,9 @@ class Aircraft:
     com1: float = 118.3
     com2: float = 121.5
     squawk: str = "1200"
+    xpdr_mode: int = 4
+    tx_radio: int = 1
+    xpdr_ident: bool = False
     gear_down: bool = True
     flaps: int = 0
     engine_running: bool = True
@@ -28,7 +33,7 @@ class Aircraft:
             "latitude": (-90, 90), "longitude": (-180, 180),
             "altitude": (-1500, 60000), "field_elevation": (-1500, 15000),
             "heading": (0, 360), "speed": (0, 700), "climb_rate": (-10000, 10000),
-            "com1": (118, 136.975), "com2": (118, 136.975), "flaps": (0, 3),
+            "xpdr_mode": (0, 5), "tx_radio": (1, 2), "com1": (118, 136.975), "com2": (118, 136.975), "flaps": (0, 3),
         }
         for name, (minimum, maximum) in limits.items():
             value = getattr(self, name)
@@ -73,6 +78,12 @@ class Aircraft:
 
     def values(self) -> dict[str, float | int | str]:
         agl = self.altitude - self.field_elevation
+        along, right = local_position(self.latitude, self.longitude)
+        on_runway = (agl == 0 and abs(self.field_elevation - ELEVATION) < 1
+                     and abs(along) <= LENGTH / 2 and abs(right) <= WIDTH / 2)
+        com1_kind = next((name for _, mhz, name in FREQUENCIES if abs(self.com1 - mhz) < .0001), "")
+        if math.hypot(along, right) > 25 * 1852:
+            com1_kind = ""
         return {
             "PLANE LATITUDE": self.latitude,
             "PLANE LONGITUDE": self.longitude,
@@ -82,6 +93,7 @@ class Aircraft:
             "RADIO HEIGHT": agl,
             "GROUND ALTITUDE": self.field_elevation,
             "SIM ON GROUND": int(agl == 0),
+            "ON ANY RUNWAY": int(on_runway),
             "VERTICAL SPEED": self.climb_rate,
             "PLANE HEADING DEGREES TRUE": self.heading % 360,
             "PLANE HEADING DEGREES MAGNETIC": self.heading % 360,
@@ -93,10 +105,14 @@ class Aircraft:
             "ATC MODEL": "C172",
             "COM ACTIVE FREQUENCY:1": self.com1,
             "COM ACTIVE FREQUENCY:2": self.com2,
+            "COM ACTIVE FREQ TYPE:1": com1_kind,
+            "COM ACTIVE FREQ IDENT:1": "KPAE" if com1_kind else "",
             "COM STANDBY FREQUENCY:1": 121.5,
-            "COM TRANSMIT:1": 1,
+            "COM TRANSMIT:1": int(self.tx_radio == 1),
+            "COM TRANSMIT:2": int(self.tx_radio == 2),
             "TRANSPONDER CODE:1": int(self.squawk, 16),
-            "TRANSPONDER STATE:1": 4,
+            "TRANSPONDER STATE:1": self.xpdr_mode,
+            "TRANSPONDER IDENT:1": int(self.xpdr_ident),
             "GEAR HANDLE POSITION": int(self.gear_down),
             "GEAR TOTAL PCT EXTENDED": 100 if self.gear_down else 0,
             "FLAPS HANDLE INDEX": self.flaps,
