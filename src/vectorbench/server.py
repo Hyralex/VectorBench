@@ -1,0 +1,144 @@
+"""Subset of the SimConnect v6 TCP protocol used by LocalTC."""
+
+import asyncio
+import logging
+import struct
+from collections import defaultdict
+from dataclasses import dataclass
+
+from .aircraft import Aircraft
+
+LOG = logging.getLogger(__name__)
+FORMATS = {1: "i", 2: "q", 3: "f", 4: "d", 5: "8s", 6: "32s",
+           7: "64s", 8: "128s", 9: "256s", 10: "260s"}
+
+
+def reply(kind: int, body: bytes) -> bytes:
+    return struct.pack("<III", 12 + len(body), 1, kind) + body
+
+
+def decode_string(raw: bytes) -> str:
+    return raw.split(b"\0", 1)[0].decode("utf-8", errors="replace")
+
+
+@dataclass
+class Subscription:
+    definition: int
+    object_id: int
+    period: int
+    changed: bool
+    last: bytes | None = None
+
+
+class Session:
+    def __init__(self, aircraft: Aircraft, writer: asyncio.StreamWriter):
+        self.aircraft = aircraft
+        self.writer = writer
+        self.definitions = defaultdict(list)
+        self.subscriptions: dict[int, Subscription] = {}
+        self.warned = set()
+
+    def warn(self, message: str) -> None:
+        if message not in self.warned:
+            self.warned.add(message)
+            LOG.warning(message)
+
+    def send(self, kind: int, body: bytes) -> None:
+        self.writer.write(reply(kind, body))
+
+    def data(self, request: int, sub: Subscription) -> None:
+        fields = self.definitions[sub.definition]
+        values = self.aircraft.values()
+        payload = bytearray()
+        for name, datatype in fields:
+            fmt = FORMATS[datatype]
+            if name not in values:
+                self.warn(f"Synthetic default for {name}")
+            value = values.get(name, "" if fmt.endswith("s") else 0)
+            if fmt.endswith("s"):
+                value = str(value).encode()
+            elif fmt in ("i", "q"):
+                value = int(value)
+            payload.extend(struct.pack("<" + fmt, value))
+        if sub.changed and payload == sub.last:
+            return
+        sub.last = bytes(payload)
+        header = struct.pack("<7I", request, sub.object_id, sub.definition, 0, 1, 1, len(fields))
+        self.send(8, header + payload)
+
+    def handle(self, call: int, body: bytes) -> None:
+        if call == 1:
+            LOG.info("Simulated connection from %s", decode_string(body[:256]))
+            self.send(2, struct.pack("<256s10I", b"KittyHawk", 11, 0, 0, 0, 11, 0, 0, 0, 0, 0))
+        elif call == 12:
+            definition = struct.unpack_from("<I", body)[0]
+            name = decode_string(body[4:260])
+            datatype = struct.unpack_from("<I", body, 516)[0]
+            if datatype not in FORMATS:
+                raise ValueError(f"Unsupported datatype {datatype}")
+            self.definitions[definition].append((name, datatype))
+        elif call == 13:
+            self.definitions.pop(struct.unpack("<I", body)[0], None)
+        elif call == 14:
+            request, definition, object_id, period, flags, origin, interval, limit = struct.unpack("<8I", body)
+            if period == 0:
+                self.subscriptions.pop(request, None)
+                return
+            if object_id != 0 or flags & 2 or origin or interval or limit:
+                self.warn("Unsupported object request options")
+                return
+            sub = Subscription(definition, object_id, period, bool(flags & 1))
+            self.data(request, sub)
+            if period != 1:
+                self.subscriptions[request] = sub
+        elif call == 23:
+            event = struct.unpack_from("<I", body)[0]
+            if decode_string(body[4:]).lower() == "simstart":
+                self.send(4, struct.pack("<3I", 0, event, 0))
+        elif call == 15:
+            request, definition, _, _ = struct.unpack("<4I", body)
+            self.send(9, struct.pack("<7I", request, 0, definition, 0, 0, 0, 0))
+        elif call == 0x49:
+            _, request = struct.unpack("<2I", body)
+            self.send(18, struct.pack("<4I", request, 0, 0, 1))
+        elif call == 0x46:
+            _, request = struct.unpack_from("<2I", body)
+            self.send(29, struct.pack("<I", request))
+        elif call not in (4, 6, 7, 9, 0x45):
+            self.warn(f"Unsupported call 0x{call:02x}")
+
+    async def periodic(self) -> None:
+        while True:
+            await asyncio.sleep(1)
+            for request, sub in self.subscriptions.items():
+                self.data(request, sub)
+            await self.writer.drain()
+
+
+async def serve_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, aircraft: Aircraft) -> None:
+    session = Session(aircraft, writer)
+    periodic = asyncio.create_task(session.periodic())
+    try:
+        while True:
+            header = await reader.readexactly(16)
+            size, version, call, _ = struct.unpack("<4I", header)
+            if not 16 <= size <= 1 << 20 or version != 6 or call >> 28 != 15:
+                raise ValueError("Invalid SimConnect header")
+            body = await reader.readexactly(size - 16)
+            session.handle(call & 0x0FFFFFFF, body)
+            await writer.drain()
+    except (asyncio.IncompleteReadError, ConnectionError):
+        pass
+    except (ValueError, struct.error) as exc:
+        LOG.warning("Invalid client request: %s", exc)
+    finally:
+        periodic.cancel()
+        await asyncio.gather(periodic, return_exceptions=True)
+        writer.close()
+        await writer.wait_closed()
+
+
+async def start_server(aircraft: Aircraft, port: int = 500) -> asyncio.Server:
+    return await asyncio.start_server(
+        lambda reader, writer: serve_client(reader, writer, aircraft), "127.0.0.1", port
+    )
