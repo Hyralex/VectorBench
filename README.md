@@ -2,18 +2,22 @@
 
 A standalone SimConnect test server for flight simulation applications.
 
-**Development status:** Phase 1 prototype. The protocol currently supports a limited set of telemetry requests, with synthetic values and empty facility and traffic lists. See [specification](SPECIFICATION.md).
+**Development status:** Phase 2 aircraft control panel. The protocol currently supports a limited set of telemetry requests, with synthetic values and empty facility and traffic lists. See [specification](SPECIFICATION.md).
 
 ## Run
 
-With Python 3.12 or newer and MSFS closed, in PowerShell:
+For the portable Windows build, extract the full ZIP and open VectorBench.exe. With Python 3.12 or newer (including Tkinter) and MSFS closed, the source version can be started in PowerShell:
 
 ```powershell
 $env:PYTHONPATH = "src"
-python -m vectorbench --altitude 2000 --climb-rate 600
+python -m vectorbench --gui
 ```
 
-Use LocalTC's explicit MSFS simulator setting and built-in connection in a test profile. The server listens on loopback port 500 by default. Stop with Ctrl+C. Close other SimConnect clients before testing.
+In LocalTC Settings, select **MSFS 2020 or 2024** from the Simulator dropdown and restart LocalTC. Use a test profile with its built-in connection. VectorBench listens on loopback port 500. Close other SimConnect clients before testing.
+
+Choose a preset or edit the aircraft controls and press Apply. The aircraft starts held, with telemetry still available to LocalTC. Run advances position and altitude, Hold freezes movement, and Reset aircraft restores the selected preset. Read live copies the current flight values into the editable controls. The motion speed selector accelerates aircraft movement only.
+
+The Diagnostics button shows unsupported calls and synthetic default variables. For the original headless workflow, use `python -m vectorbench --altitude 2000 --climb-rate 600`.
 
 ## Test
 
@@ -22,10 +26,19 @@ $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 ```
 
-No runtime dependencies are required. The current prototype uses fixed coordinates while the altitude changes. Airport facilities, full aircraft controls and traffic simulation are planned milestones.
+No third-party runtime dependencies are required. Airport facilities, bidirectional simulator commands and traffic simulation are planned milestones.
 
 ## LocalTC compatibility
 
-The optional `tests/check_localtc.py` script uses LocalTC's own live bridge and TCP client on an isolated port. Run it with LocalTC's Python environment and its development source directory on PYTHONPATH. The check verifies the aircraft identity, coordinates and a 2,000 to 3,000 ft altitude update.
+The optional `tests/check_localtc.py` script uses LocalTC's own live bridge and TCP client on an isolated port. Run it with LocalTC's Python environment and its development source directory on PYTHONPATH. The check verifies the aircraft identity and changes to coordinates, altitude, heading, speed, COM1 and squawk.
 
-This is a bridge-level check. The desktop workflow, default port discovery, long-running sessions and reconnect acceptance tests remain pending.
+This is a bridge-level check. The Tk controls and packaged executable startup have also been smoke-tested on Windows. Default port discovery, extended sessions and reconnect acceptance tests remain pending.
+
+## Build a Windows ZIP
+
+Install PyInstaller into a Windows Python environment with Tkinter, then run:
+
+```powershell
+python -m PyInstaller --noconfirm --windowed --name VectorBench --paths src src/vectorbench/desktop.py
+Compress-Archive -Path dist/VectorBench -DestinationPath dist/VectorBench-0.1.0-win64.zip -Force
+```

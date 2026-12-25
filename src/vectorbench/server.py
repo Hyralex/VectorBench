@@ -3,8 +3,9 @@
 import asyncio
 import logging
 import struct
+import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .aircraft import Aircraft
 
@@ -30,13 +31,22 @@ class Subscription:
     last: bytes | None = None
 
 
+@dataclass
+class Diagnostics:
+    clients: dict[int, str] = field(default_factory=dict)
+    last_poll: float | None = None
+    defaults: set[str] = field(default_factory=set)
+    unsupported: set[str] = field(default_factory=set)
+
+
 class Session:
-    def __init__(self, aircraft: Aircraft, writer: asyncio.StreamWriter):
+    def __init__(self, aircraft: Aircraft, writer: asyncio.StreamWriter, diagnostics: Diagnostics):
         self.aircraft = aircraft
         self.writer = writer
         self.definitions = defaultdict(list)
         self.subscriptions: dict[int, Subscription] = {}
         self.warned = set()
+        self.diagnostics = diagnostics
 
     def warn(self, message: str) -> None:
         if message not in self.warned:
@@ -53,7 +63,10 @@ class Session:
         for name, datatype in fields:
             fmt = FORMATS[datatype]
             if name not in values:
-                self.warn(f"Synthetic default for {name}")
+                self.diagnostics.defaults.add(name)
+                if name not in self.warned:
+                    LOG.debug("Synthetic default for %s", name)
+                    self.warned.add(name)
             value = values.get(name, "" if fmt.endswith("s") else 0)
             if fmt.endswith("s"):
                 value = str(value).encode()
@@ -68,7 +81,9 @@ class Session:
 
     def handle(self, call: int, body: bytes) -> None:
         if call == 1:
-            LOG.info("Simulated connection from %s", decode_string(body[:256]))
+            name = decode_string(body[:256])
+            self.diagnostics.clients[id(self)] = name
+            LOG.info("Simulated connection from %s", name)
             self.send(2, struct.pack("<256s10I", b"KittyHawk", 11, 0, 0, 0, 11, 0, 0, 0, 0, 0))
         elif call == 12:
             definition = struct.unpack_from("<I", body)[0]
@@ -78,9 +93,14 @@ class Session:
                 raise ValueError(f"Unsupported datatype {datatype}")
             self.definitions[definition].append((name, datatype))
         elif call == 13:
-            self.definitions.pop(struct.unpack("<I", body)[0], None)
+            definition = struct.unpack("<I", body)[0]
+            self.definitions.pop(definition, None)
+            self.subscriptions = {key: sub for key, sub in self.subscriptions.items()
+                                  if sub.definition != definition}
         elif call == 14:
             request, definition, object_id, period, flags, origin, interval, limit = struct.unpack("<8I", body)
+            self.diagnostics.last_poll = time.monotonic()
+            self.subscriptions.pop(request, None)
             if period == 0:
                 self.subscriptions.pop(request, None)
                 return
@@ -105,6 +125,7 @@ class Session:
             _, request = struct.unpack_from("<2I", body)
             self.send(29, struct.pack("<I", request))
         elif call not in (4, 6, 7, 9, 0x45):
+            self.diagnostics.unsupported.add(f"0x{call:02x}")
             self.warn(f"Unsupported call 0x{call:02x}")
 
     async def periodic(self) -> None:
@@ -115,8 +136,9 @@ class Session:
             await self.writer.drain()
 
 
-async def serve_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, aircraft: Aircraft) -> None:
-    session = Session(aircraft, writer)
+async def serve_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, aircraft: Aircraft,
+                       diagnostics: Diagnostics) -> None:
+    session = Session(aircraft, writer, diagnostics)
     periodic = asyncio.create_task(session.periodic())
     try:
         while True:
@@ -132,13 +154,15 @@ async def serve_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
     except (ValueError, struct.error) as exc:
         LOG.warning("Invalid client request: %s", exc)
     finally:
+        diagnostics.clients.pop(id(session), None)
         periodic.cancel()
         await asyncio.gather(periodic, return_exceptions=True)
         writer.close()
         await writer.wait_closed()
 
 
-async def start_server(aircraft: Aircraft, port: int = 500) -> asyncio.Server:
+async def start_server(aircraft: Aircraft, port: int = 500, diagnostics: Diagnostics | None = None) -> asyncio.Server:
+    diagnostics = diagnostics or Diagnostics()
     return await asyncio.start_server(
-        lambda reader, writer: serve_client(reader, writer, aircraft), "127.0.0.1", port
+        lambda reader, writer: serve_client(reader, writer, aircraft, diagnostics), "127.0.0.1", port
     )

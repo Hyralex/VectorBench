@@ -22,18 +22,29 @@ async def run(aircraft: Aircraft, port: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="VectorBench SimConnect prototype")
+    parser = argparse.ArgumentParser(description="VectorBench SimConnect aircraft simulator")
     parser.add_argument("--port", type=int, default=500)
     parser.add_argument("--altitude", type=float, default=2000)
     parser.add_argument("--climb-rate", type=float, default=0)
+    parser.add_argument("--gui", action="store_true", help="Open the interactive aircraft panel")
     args = parser.parse_args()
+    aircraft = Aircraft(altitude=args.altitude, climb_rate=args.climb_rate)
+    try:
+        aircraft.validate()
+    except ValueError as exc:
+        parser.error(str(exc))
     if sys.platform == "win32":
-        processes = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True).lower()
+        processes = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True,
+                                            creationflags=subprocess.CREATE_NO_WINDOW).lower()
         if '"flightsimulator.exe"' in processes or '"flightsimulator2024.exe"' in processes:
             parser.error("Close MSFS before launching VectorBench.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        asyncio.run(run(Aircraft(altitude=args.altitude, climb_rate=args.climb_rate), args.port))
+        if args.gui:
+            from .ui import run_panel
+            asyncio.run(run_panel(aircraft, args.port))
+        else:
+            asyncio.run(run(aircraft, args.port))
     except KeyboardInterrupt:
         pass
 

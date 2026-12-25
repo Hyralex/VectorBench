@@ -35,7 +35,7 @@ Bind exclusively to 127.0.0.1:500. Check for MSFS and conflicting endpoints befo
 | State | Dataclasses, monotonic clock, versioned JSON | Repeatable scenarios with editable presets |
 | Verification and distribution | pytest and PyInstaller folder build | Automated tests and a portable Windows ZIP |
 
-Run Tk on the main thread. A worker owns the network loop, simulation clock and aircraft state. Exchange validated commands and immutable snapshots through queues. A headless entry point runs the same engine for automated checks. Keep the packet codec, motion model and controls independent.
+Run Tk on the main thread. The desktop implementation pumps Tk events alongside the asyncio network loop and simulation clock, so aircraft updates are serialized on one thread. A headless entry point runs the same engine for automated checks. Keep the packet codec, motion model and controls independent.
 
 ## Milestones and acceptance
 

@@ -1,6 +1,7 @@
 """Manual compatibility check using LocalTC's real bridge and TCP client."""
 
 import asyncio
+from dataclasses import replace
 
 from localtc.config import LiveConfig
 from localtc.sim_api import AircraftIdentity, OwnshipState
@@ -33,10 +34,17 @@ async def check():
                     if isinstance(event, OwnshipState):
                         if event.alt_msl_ft == 2000:
                             initial = True
-                            aircraft.altitude = 3000
+                            aircraft.apply(replace(aircraft, altitude=3000, latitude=48,
+                                                   longitude=-122.25, heading=45, speed=120,
+                                                   com1=122.5, squawk="4321"))
                         if identity and initial and event.alt_msl_ft == 3000:
                             assert abs(event.lat - aircraft.latitude) < 0.000001
-                            print("PASS: LocalTC identity, position and altitude 2000 -> 3000 ft")
+                            assert abs(event.lon - aircraft.longitude) < 0.000001
+                            assert event.hdg_true == 45
+                            assert event.gs_kt == 120
+                            assert event.com1_mhz == 122.5
+                            assert event.squawk == "4321"
+                            print("PASS: LocalTC identity, position, altitude, heading, speed, radio and squawk")
                             return
         finally:
             await source.stop()
