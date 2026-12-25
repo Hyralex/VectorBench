@@ -17,6 +17,10 @@ In LocalTC Settings, select **MSFS 2020 or 2024** from the Simulator dropdown an
 
 Choose a preset or edit the aircraft controls and press Apply. The aircraft starts held, with telemetry still available to LocalTC. Run advances position and altitude, Hold freezes movement, and Reset aircraft restores the selected preset. Read live copies the current flight values into the editable controls. The motion speed selector accelerates aircraft movement only.
 
+The north-up map follows the aircraft. Zoom with the mouse wheel or +/−. Right-click to fill in coordinates, then choose Apply to relocate. Read live discards pending edits. Range rings switches to the offline view.
+
+Map tiles © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The app requests visible tiles from tile.openstreetmap.org, which receives the map area and zoom level. Tiles are cached under %LOCALAPPDATA%/VectorBench/tiles for reuse. New areas require internet access.
+
 The Diagnostics button shows unsupported calls and synthetic default variables. For the original headless workflow, use `python -m vectorbench --altitude 2000 --climb-rate 600`.
 
 ## Test
@@ -40,5 +44,5 @@ Install PyInstaller into a Windows Python environment with Tkinter, then run:
 
 ```powershell
 python -m PyInstaller --noconfirm --windowed --name VectorBench --paths src src/vectorbench/desktop.py
-Compress-Archive -Path dist/VectorBench -DestinationPath dist/VectorBench-0.1.0-win64.zip -Force
+Compress-Archive -Path dist/VectorBench -DestinationPath dist/VectorBench-0.1.1-win64.zip -Force
 ```

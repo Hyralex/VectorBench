@@ -1,7 +1,7 @@
 """Desktop aircraft control panel."""
 
 import asyncio
-import math
+from .mapview import MovingMap
 import time
 import tkinter as tk
 from dataclasses import replace
@@ -29,22 +29,39 @@ class Panel:
         self.initial = replace(aircraft)
         self.running = False
         self.closed = False
-        self.track = []
-        self.last_track = 0.0
         root.title("VectorBench | Aircraft simulator")
-        root.geometry("980x690")
-        root.minsize(830, 650)
+        root.geometry("1120x760")
+        root.minsize(930, 720)
         root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style(root)
         style.theme_use("clam")
-        style.configure(".", background="#18232e", foreground="#e1ebf2", font=("Segoe UI", 10))
-        style.configure("TFrame", background="#18232e")
-        style.configure("TLabel", background="#18232e")
-        style.configure("TButton", padding=7)
-        style.configure("TLabelframe", background="#18232e", foreground="#e1ebf2")
-        style.configure("TLabelframe.Label", background="#18232e", foreground="#a9c5d4")
-        style.configure("TCheckbutton", background="#18232e")
-        root.configure(background="#18232e")
+        style.configure(".", background="#101d2a", foreground="#e1ebf2", font=("Segoe UI", 10))
+        style.configure("TFrame", background="#101d2a")
+        style.configure("TLabel", background="#101d2a")
+        accent = "#5de5c5"
+        style.configure("TButton", padding=(9,6), background="#263e54", foreground="white",
+                        bordercolor="#415b71", lightcolor="#263e54", darkcolor="#263e54")
+        style.map("TButton", background=[("pressed","#146574"), ("active","#365973")])
+        style.configure("Accent.TButton", background=accent, foreground="#082c31",
+                        bordercolor=accent, lightcolor=accent, darkcolor=accent, font=("Segoe UI",10,"bold"))
+        style.map("Accent.TButton", background=[("pressed","#30b8a2"),("active","#97f7de")])
+        for kind in ("TEntry", "TCombobox"):
+            style.configure(kind, fieldbackground="#203549", foreground="white", insertcolor="white",
+                            background="#29465c", arrowcolor="white", padding=4, bordercolor="#486477",
+                            lightcolor="#203549", darkcolor="#203549", selectbackground="#146b88",
+                            selectforeground="white")
+            style.map(kind, fieldbackground=[("readonly","#203549"),("focus","#203549")],
+                      foreground=[("readonly","white"),("focus","white")],
+                      bordercolor=[("focus",accent)], background=[("active","#365974")])
+        root.option_add("*TCombobox*Listbox.background", "#203549")
+        root.option_add("*TCombobox*Listbox.foreground", "white")
+        root.option_add("*TCombobox*Listbox.selectBackground", "#146b88")
+        style.map("TCheckbutton", background=[("active","#101d2a")])
+        style.configure("TLabelframe", borderwidth=0)
+        style.configure("TLabelframe", background="#101d2a", foreground="#e1ebf2")
+        style.configure("TLabelframe.Label", background="#101d2a", foreground="#a9c5d4")
+        style.configure("TCheckbutton", background="#101d2a")
+        root.configure(background="#101d2a")
         outer = ttk.Frame(root, padding=16)
         outer.pack(fill="both", expand=True)
         header = ttk.Frame(outer)
@@ -56,8 +73,20 @@ class Panel:
         body.pack(fill="both", expand=True)
         left = ttk.Frame(body)
         left.pack(side="left", fill="both", expand=True, padx=(0, 14))
-        self.canvas = tk.Canvas(left, bg="#0d1b25", highlightthickness=0)
+        tools = ttk.Frame(left)
+        tools.pack(fill="x", pady=(0,8))
+        self.canvas = tk.Canvas(left, width=350, height=200, bg="#0d1b25", highlightthickness=0)
+        self.map = MovingMap(self.canvas, self.place)
+        self.mode = ttk.Button(tools, text="Range rings", command=self.change_view)
+        self.mode.pack(side="right")
+        for label, step in (("+",1),("−",-1)):
+            ttk.Button(tools, text=label, width=2, command=lambda n=step: self.map.scale(n)).pack(
+                side="right", padx=(0,5))
+        self.title = ttk.Label(tools, foreground=accent, font=("Segoe UI",11,"bold"))
+        self.title.pack(side="left")
         self.canvas.pack(fill="both", expand=True)
+        self.hint = ttk.Label(left, foreground="#abc5d6")
+        self.hint.pack(anchor="w", pady=(6,0))
         self.live = ttk.Label(left, font=("Consolas", 12), justify="left")
         self.live.pack(anchor="w", pady=10)
         ttk.Label(left, text="Flat terrain  •  Zero wind / variation  •  IAS ≈ GS",
@@ -66,9 +95,9 @@ class Panel:
         controls.pack(side="right", fill="y")
         self.entries = {}
         for row, (name, label, _) in enumerate(FIELDS):
-            ttk.Label(controls, text=label).grid(row=row, column=0, sticky="w", pady=3)
-            entry = ttk.Entry(controls, width=16)
-            entry.grid(row=row, column=1, padx=(12, 0), sticky="ew", pady=3)
+            ttk.Label(controls, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            entry = ttk.Entry(controls, width=16, font=("Consolas",11))
+            entry.grid(row=row, column=1, padx=(12, 0), sticky="ew", pady=2)
             self.entries[name] = entry
         self.switches = {}
         for row, (name, label) in enumerate((("gear_down", "Gear down"),
@@ -79,7 +108,7 @@ class Panel:
             self.switches[name] = var
         actions = ttk.Frame(controls)
         actions.grid(row=15, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Button(actions, text="Apply", command=self.apply).pack(side="left", fill="x", expand=True)
+        ttk.Button(actions, text="Apply", style="Accent.TButton", command=self.apply).pack(side="left", fill="x", expand=True)
         ttk.Button(actions, text="Read live", command=self.load_fields).pack(side="left", padx=(6, 0))
         bar = ttk.Frame(outer)
         bar.pack(fill="x", pady=(12, 8))
@@ -87,7 +116,7 @@ class Panel:
         ttk.Combobox(bar, textvariable=self.preset, values=("Parked", "Climb", "Cruise", "Final"),
                      state="readonly", width=10).pack(side="left")
         ttk.Button(bar, text="Load preset", command=self.load_preset).pack(side="left", padx=6)
-        self.run_button = ttk.Button(bar, text="Run", command=self.toggle)
+        self.run_button = ttk.Button(bar, text="Run", style="Accent.TButton", command=self.toggle)
         self.run_button.pack(side="left")
         ttk.Button(bar, text="Reset aircraft", command=self.reset).pack(side="left", padx=6)
         self.rate = tk.StringVar(root, "1")
@@ -99,7 +128,26 @@ class Panel:
         self.status.pack(anchor="w")
         self.load_fields()
 
+        root.update_idletasks()
+        root.minsize(max(930,bar.winfo_reqwidth()+36,controls.winfo_reqwidth()+550),
+                     controls.winfo_reqheight()+header.winfo_reqheight()+bar.winfo_reqheight()+100)
+
+    def change_view(self):
+        self.map.online = not self.map.online
+        if not self.map.online:
+            for task in self.map.pending.values():
+                task.cancel()
+            self.map.pending.clear()
+        self.mode.configure(text="Range rings" if self.map.online else "Show map")
+
+    def place(self, lat, lon):
+        for name, value in (("latitude", lat), ("longitude", lon)):
+            self.entries[name].delete(0, "end")
+            self.entries[name].insert(0, f"{value:.6f}")
+        self.entries["latitude"].focus_set()
+
     def close(self):
+        self.map.pool.shutdown(wait=False, cancel_futures=True)
         self.closed = True
 
     def load_fields(self):
@@ -108,21 +156,22 @@ class Panel:
             entry = self.entries[name]
             entry.delete(0, "end")
             entry.insert(0, f"{value:.6f}".rstrip("0").rstrip(".") if converter is float else str(value))
+        self.baseline = {name: entry.get() for name, entry in self.entries.items()}
         for name, var in self.switches.items():
             var.set(getattr(self.aircraft, name))
 
     def apply(self):
         try:
-            values = {name: converter(self.entries[name].get()) for name, _, converter in FIELDS}
+            values = {name: converter(self.entries[name].get()) for name, _, converter in FIELDS
+                      if self.entries[name].get() != self.baseline[name]}
             values.update({name: var.get() for name, var in self.switches.items()})
-            self.aircraft.apply(Aircraft(**values))
+            self.aircraft.apply(replace(self.aircraft, **values))
         except ValueError as exc:
             messagebox.showerror("Invalid aircraft state", str(exc), parent=self.root)
             return
-        self.recenter()
-
-    def recenter(self):
-        self.track.clear()
+        if "latitude" in values or "longitude" in values:
+            self.map.track.clear()
+        self.load_fields()
 
     def toggle(self):
         self.running = not self.running
@@ -137,7 +186,7 @@ class Panel:
         self.run_button.configure(text="Run")
         self.aircraft.apply(self.initial)
         self.load_fields()
-        self.recenter()
+        self.map.track.clear()
 
     def show_diagnostics(self):
         defaults = "\n".join(sorted(self.diagnostics.defaults)) or "None"
@@ -152,8 +201,11 @@ class Panel:
     def render(self):
         a = self.aircraft
         now = time.monotonic()
-        self.live.configure(text=f"{a.callsign}   {'GROUND' if a.altitude == a.field_elevation else 'AIRBORNE'}\n"
-                                 f"{a.latitude:.6f}°  {a.longitude:.6f}°\n"
+        state = "GROUND" if a.altitude == a.field_elevation else "AIRBORNE"
+        self.title.configure(text=f"{a.callsign}    /    {state}    /    {'RUNNING' if self.running else 'HELD'}")
+        self.hint.configure(text="Right-click to set coordinates, then Apply   ·   Scroll to zoom"
+                            if self.map.online else "North up   ·   Range rings every 2 NM")
+        self.live.configure(text=f"{a.latitude:.6f}°  {a.longitude:.6f}°\n"
                                  f"{a.altitude:,.0f} ft MSL  |  {a.altitude-a.field_elevation:,.0f} ft AGL\n"
                                  f"{a.speed:.0f} kt  |  {a.heading % 360:03.0f}°  |  {a.climb_rate:+.0f} ft/min")
         names = ", ".join(self.diagnostics.clients.values()) or "Waiting for client"
@@ -162,32 +214,7 @@ class Panel:
         self.status.configure(text=f"{names}  •  Last poll {age}  •  "
                                    f"{len(self.diagnostics.unsupported)} unsupported calls  •  "
                                    f"{len(self.diagnostics.defaults)} defaults")
-        c = self.canvas
-        w, h = c.winfo_width(), c.winfo_height()
-        c.delete("all")
-        x, y = w / 2, h / 2
-        px_per_nm = min(w, h) / 12
-        for radius in (2, 4, 6):
-            r = radius * px_per_nm
-            c.create_oval(x-r, y-r, x+r, y+r, outline="#294552")
-            c.create_text(x+5, y-r-8, anchor="w", text=f"{radius} NM", fill="#819bab")
-        c.create_text(x, 20, text="N", fill="#b8d5e2", font=("Segoe UI", 12, "bold"))
-        c.create_text(12, 12, text="TRACK VIEW", anchor="nw", fill="#819bab")
-        if now - self.last_track >= 0.5:
-            self.track.append((a.latitude, a.longitude))
-            self.track = self.track[-600:]
-            self.last_track = now
-        def project(lat, lon):
-            delta_lon = (lon - a.longitude + 180) % 360 - 180
-            return (x + delta_lon * 60 * math.cos(math.radians(a.latitude)) * px_per_nm,
-                    y - (lat - a.latitude) * 60 * px_per_nm)
-        points = [coordinate for pair in self.track for coordinate in project(*pair)]
-        if len(points) >= 4:
-            c.create_line(*points, fill="#4daeae", width=2)
-        bearing = math.radians(a.heading)
-        dx, dy = math.sin(bearing), -math.cos(bearing)
-        c.create_polygon(x+dx*19, y+dy*19, x-dx*11-dy*9, y-dy*11+dx*9,
-                         x-dx*5, y-dy*5, x-dx*11+dy*9, y-dy*11-dx*9, fill="#75e3d0")
+        self.map.draw(a)
 
 
 async def run_panel(aircraft: Aircraft, port: int) -> None:
