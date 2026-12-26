@@ -16,6 +16,24 @@ async def receive(reader):
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_simulation_rate_readback(self):
+        diagnostics=Diagnostics(simulation_rate=4.)
+        async with await start_server(Aircraft(),0,diagnostics) as server:
+            reader,writer=await asyncio.open_connection("127.0.0.1",server.sockets[0].getsockname()[1])
+            try:
+                writer.write(packet(12,struct.pack("<I256s256sIfI",1,b"SIMULATION RATE",b"",4,0,0)))
+                request=packet(14,struct.pack("<8I",8,1,0,1,0,0,0,0))
+                for rate in (4.,.5,8.):
+                    diagnostics.simulation_rate=rate
+                    writer.write(request)
+                    await writer.drain()
+                    kind,body=await receive(reader)
+                    self.assertEqual(kind,8)
+                    self.assertEqual(struct.unpack_from("<d",body,28)[0],rate)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
     async def test_shutdown_disconnects_active_and_unopened_clients(self):
         diagnostics = Diagnostics()
         server = await start_server(Aircraft(), 0, diagnostics)

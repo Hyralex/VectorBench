@@ -5,6 +5,7 @@ The phase tracker uses exercise timestamps so its normal dwell rules still apply
 """
 
 import asyncio
+import argparse
 from msgspec.structs import replace
 
 from localtc.atc_core.airport import AirportGeometry
@@ -15,12 +16,13 @@ from localtc.sim_api import (AirportData, NearbyAirports, OwnshipState, RequestA
 from localtc.sim_bridge.simconnect_source import SimConnectSource
 from localtc.sim_bridge.wire import SimConnectWire
 
-from vectorbench.airport import ELEVATION
-from vectorbench.exercises import EXERCISES, ExerciseClock
+from vectorbench.airport import PACKS
+from vectorbench.exercises import exercises_for, ExerciseClock
 from vectorbench.server import Diagnostics, start_server
 
 
 async def check_exercise(exercise, attempt):
+    pack = PACKS[exercise.icao]
     aircraft = exercise.state(0)
     diagnostics = Diagnostics()
     clock = ExerciseClock(exercise, aircraft)
@@ -30,26 +32,26 @@ async def check_exercise(exercise, attempt):
         LiveConfig(connect_timeout_s=5, ownship_hz=30, nearest_airport_interval_s=0.3),
         dll_factory=lambda: SimConnectWire([("tcp", ("127.0.0.1", port))]),
     )
-    tracker = PhaseTracker(destination="KPAE")
+    tracker = PhaseTracker(destination=pack.icao)
     async with server:
         try:
             await source.start()
-            await source.send(RequestAirportData(icao="KPAE"))
+            await source.send(RequestAirportData(icao=pack.icao))
             events = source.events().__aiter__()
             airport = None
             nearby = False
             async with asyncio.timeout(15):
                 while airport is None or not nearby:
                     event = await anext(events)
-                    if isinstance(event, AirportData) and event.airport.icao == "KPAE":
+                    if isinstance(event, AirportData) and event.airport.icao == pack.icao:
                         airport = event.airport
                     if isinstance(event, NearbyAirports):
-                        nearby = any(a.icao == "KPAE" for a in event.airports)
+                        nearby = any(a.icao == pack.icao for a in event.airports)
                 geometry = AirportGeometry(airport)
-                assert airport.elev_ft == ELEVATION
-                assert {end.ident for end in geometry.ends} == {"16R", "34L"}
+                assert airport.elev_ft == pack.elevation
+                assert {end.ident for end in geometry.ends} == {pack.reciprocal, pack.runway}
                 assert len(geometry.hold_shorts) == 3 and airport.parking and airport.taxi_paths
-                assert {f.mhz for f in airport.frequencies} >= {120.2, 121.8}
+                assert {f.mhz for f in airport.frequencies} >= {pack.frequency("Ground"), pack.frequency("Tower")}
                 tracker.handle(AirportData(t=0, airport=airport))
                 await source.send(SetComFrequency(hz=122500000))
                 await source.send(SendSimEvent(name="XPNDR_SET", value=0x4321))
@@ -80,15 +82,19 @@ async def check_exercise(exercise, attempt):
                         break
                     clock.advance(2)
             assert tuple(phases) == exercise.expected, (exercise.name, phases)
-            print(f"PASS {attempt}: {exercise.name} | {' -> '.join(phases)} | KPAE and radio readback", flush=True)
+            print(f"PASS {attempt}: {exercise.name} | {' -> '.join(phases)} | {pack.icao} and radio readback", flush=True)
         finally:
             await source.stop()
 
 
 async def main():
-    for exercise in EXERCISES.values():
-        for attempt in (1, 2):
-            await check_exercise(exercise, attempt)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--all-airports", action="store_true")
+    args = parser.parse_args()
+    for pack in PACKS.values() if args.all_airports else [PACKS["KPAE"]]:
+        for exercise in exercises_for(pack).values():
+            for attempt in (1, 2):
+                await check_exercise(exercise, attempt)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 import argparse
 import asyncio
 import logging
+import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -27,7 +29,24 @@ def main() -> None:
     parser.add_argument("--altitude", type=float, default=2000)
     parser.add_argument("--climb-rate", type=float, default=0)
     parser.add_argument("--gui", action="store_true", help="Open the interactive aircraft panel")
+    parser.add_argument("--scenario", type=Path, help="Run two deterministic offline replays of a JSON scenario")
+    parser.add_argument("--report", type=Path, help="Write the timestamped JSON result to this file")
     args = parser.parse_args()
+    if args.scenario:
+        from .scenarios import Scenario
+        if args.gui or args.report and args.report.resolve() == args.scenario.resolve():
+            parser.error("Use a distinct report path and omit --gui for offline replay")
+        try:
+            result = Scenario.read(args.scenario).report()
+        except (ValueError, OSError, RecursionError) as error:
+            parser.error(str(error))
+        output = json.dumps(result, indent=2)
+        if args.report:
+            args.report.write_text(output + "\n", encoding="utf-8")
+        print(output)
+        raise SystemExit(0 if result["passed"] else 1)
+    if args.report:
+        parser.error("--report requires --scenario")
     aircraft = Aircraft(altitude=args.altitude, climb_rate=args.climb_rate)
     try:
         aircraft.validate()

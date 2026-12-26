@@ -4,23 +4,18 @@ import asyncio
 import logging
 import struct
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 
 from .aircraft import Aircraft
-from .airport import airport_list, facility_data
+from .protocol import FORMATS, Facilities, UnsupportedCommand, decode_string, distance_m, radio_data, radio_event
 
 LOG = logging.getLogger(__name__)
-FORMATS = {1: "i", 2: "q", 3: "f", 4: "d", 5: "8s", 6: "32s",
-           7: "64s", 8: "128s", 9: "256s", 10: "260s"}
+TRAFFIC_ID = 101
 
 
 def reply(kind: int, body: bytes) -> bytes:
     return struct.pack("<III", 12 + len(body), 1, kind) + body
-
-
-def decode_string(raw: bytes) -> str:
-    return raw.split(b"\0", 1)[0].decode("utf-8", errors="replace")
 
 
 @dataclass
@@ -40,18 +35,31 @@ class Diagnostics:
     unsupported: set[str] = field(default_factory=set)
     last_command: str = "None"
     command_count: int = 0
+    simulation_rate: float = 1.0
+    input_enumerations: int = 0
+    traffic: Aircraft | None = None
+    ground: Aircraft | None = None
+    airport_layouts: dict = field(default_factory=dict)
+    history: deque[tuple[str, str, str]] = field(default_factory=lambda: deque(maxlen=250))
+
+    def record(self, message: str, kind: str = "state") -> None:
+        self.history.append((time.strftime("%H:%M:%S"), kind, message))
 
 
 class Session:
     def __init__(self, aircraft: Aircraft, writer: asyncio.StreamWriter, diagnostics: Diagnostics):
-        self.aircraft = aircraft
+        self.flight = aircraft
         self.writer = writer
         self.definitions = defaultdict(list)
-        self.facility_definitions = defaultdict(list)
+        self.facilities = Facilities()
         self.client_events = {}
         self.subscriptions: dict[int, Subscription] = {}
         self.warned = set()
         self.diagnostics = diagnostics
+
+    @property
+    def aircraft(self):
+        return self.diagnostics.ground or self.flight
 
     def warn(self, message: str) -> None:
         if message not in self.warned:
@@ -72,9 +80,7 @@ class Session:
         finally:
             self.writer.close()
 
-    def data(self, request: int, sub: Subscription) -> None:
-        fields = self.definitions[sub.definition]
-        values = self.aircraft.values()
+    def payload(self, fields, values) -> bytearray:
         payload = bytearray()
         for name, datatype in fields:
             fmt = FORMATS[datatype]
@@ -89,61 +95,59 @@ class Session:
             elif fmt in ("i", "q"):
                 value = int(value)
             payload.extend(struct.pack("<" + fmt, value))
+        return payload
+
+    def traffic_data(self, body: bytes) -> None:
+        request, definition, radius, object_type = struct.unpack("<4I", body)
+        target = None if self.diagnostics.ground else self.diagnostics.traffic
+        fields = self.definitions.get(definition)
+        if (target is None or object_type not in (1, 2) or not fields
+                or distance_m(self.aircraft, target) > radius):
+            self.send(9, struct.pack("<7I", request, 0, definition, 0, 0, 0, 0))
+            return
+        header = struct.pack("<7I", request, TRAFFIC_ID, definition, 0, 1, 1, len(fields))
+        self.send(9, header + self.payload(fields, target.values()))
+
+    def data(self, request: int, sub: Subscription) -> None:
+        fields = self.definitions[sub.definition]
+        values = self.aircraft.values()
+        values["SIMULATION RATE"] = self.diagnostics.simulation_rate
+        payload = self.payload(fields, values)
         if sub.changed and payload == sub.last:
             return
         sub.last = bytes(payload)
         header = struct.pack("<7I", request, sub.object_id, sub.definition, 0, 1, 1, len(fields))
         self.send(8, header + payload)
 
-    def command(self, name, changes):
+    def command(self, call: int, body: bytes) -> None:
+        name = "Set data"
         try:
-            self.aircraft.apply(replace(self.aircraft, **changes))
-        except ValueError as exc:
-            self.warn(f"Rejected {name}: {exc}")
-            self.diagnostics.last_command = f"Rejected {name}: {exc}"
-        else:
-            self.diagnostics.last_command = f"{name}: {', '.join(f'{k}={v}' for k, v in changes.items())}"
-            self.diagnostics.command_count += 1
-            LOG.info(self.diagnostics.last_command)
-
-    def transmit(self, object_id, event_id, data):
-        name = self.client_events.get(event_id, f"event {event_id}")
-        if object_id != 0:
-            self.diagnostics.unsupported.add(name)
-            return
-        if name in ("COM_RADIO_SET_HZ", "COM2_RADIO_SET_HZ"):
-            self.command(name, {"com1" if name == "COM_RADIO_SET_HZ" else "com2": data / 1e6})
-        elif name == "XPNDR_SET":
-            self.command(name, {"squawk": f"{data:04x}"})
-        elif name in ("XPNDR_IDENT_ON", "XPNDR_IDENT_OFF"):
-            self.command(name, {"xpdr_ident": name.endswith("ON")})
-        elif name in ("COM1_TRANSMIT_SELECT", "COM2_TRANSMIT_SELECT"):
-            self.command(name, {"tx_radio": int(name[3])})
-        else:
-            self.diagnostics.unsupported.add(name)
-            self.warn(f"Unsupported event {name}")
-
-    def set_data(self, body):
-        definition, object_id, flags, count, size = struct.unpack_from("<5I", body)
-        fields = self.definitions.get(definition, [])
-        if object_id != 0 or flags or count != 1 or size != len(body) - 20 or not fields:
-            self.diagnostics.unsupported.add("Set data options")
-            return
-        updates = {}
-        offset = 20
-        for name, datatype in fields:
-            fmt = "<" + FORMATS[datatype]
-            value, = struct.unpack_from(fmt, body, offset)
-            offset += struct.calcsize(fmt)
-            if name == "TRANSPONDER STATE:1" and isinstance(value, (int, float)) and value in range(6):
-                updates["xpdr_mode"] = int(value)
-            elif name == "TRANSPONDER CODE:1" and isinstance(value, (int, float)) and 0 <= value <= 0x7777 and value == int(value):
-                updates["squawk"] = f"{int(value):04x}"
+            if call == 16:
+                changes = radio_data(body, self.definitions)
             else:
-                self.diagnostics.unsupported.add(f"Set {name}")
-                return
-        if offset == len(body):
-            self.command("Set data", updates)
+                if call == 5:
+                    object_id, event_id, data, _, _ = struct.unpack("<5I", body)
+                else:
+                    object_id, event_id, _, _, data, *_ = struct.unpack("<9I", body)
+                name = self.client_events.get(event_id, f"event {event_id}")
+                if object_id != 0:
+                    raise UnsupportedCommand("Unsupported target object")
+                changes = radio_event(name, data)
+            self.aircraft.apply(replace(self.aircraft, **changes))
+        except (ValueError, struct.error) as exc:
+            if isinstance(exc, UnsupportedCommand):
+                self.diagnostics.unsupported.add(name)
+            message = f"Rejected {name}: {exc}"
+            self.warn(message)
+            kind = "rejected"
+        else:
+            message = f"{name}: {', '.join(f'{k}={v}' for k, v in changes.items())}"
+            self.diagnostics.command_count += 1
+            LOG.info(message)
+            kind = "accepted"
+        self.diagnostics.last_command = message
+        client = self.diagnostics.clients.get(id(self), "Client")
+        self.diagnostics.record(f"{client}  {message}", kind)
 
     def handle(self, call: int, body: bytes) -> None:
         if call == 1:
@@ -151,19 +155,14 @@ class Session:
             if not self.diagnostics.clients:
                 self.diagnostics.last_poll = None
             self.diagnostics.clients[id(self)] = name
+            self.diagnostics.record(f"Connected  {name}")
             LOG.info("Simulated connection from %s", name)
             self.send(2, struct.pack("<256s10I", b"KittyHawk", 11, 0, 0, 0, 11, 0, 0, 0, 0, 0))
         elif call == 4:
             event_id, = struct.unpack_from("<I", body)
             self.client_events[event_id] = decode_string(body[4:]).upper()
-        elif call == 5:
-            object_id, event_id, data, _, _ = struct.unpack("<5I", body)
-            self.transmit(object_id, event_id, data)
-        elif call == 0x44:
-            object_id, event_id, _, _, data, *_ = struct.unpack("<9I", body)
-            self.transmit(object_id, event_id, data)
-        elif call == 16:
-            self.set_data(body)
+        elif call in (5, 0x44, 16):
+            self.command(call, body)
         elif call == 12:
             definition = struct.unpack_from("<I", body)[0]
             name = decode_string(body[4:260])
@@ -181,7 +180,6 @@ class Session:
             self.diagnostics.last_poll = time.monotonic()
             self.subscriptions.pop(request, None)
             if period == 0:
-                self.subscriptions.pop(request, None)
                 return
             if object_id != 0 or flags & 2 or origin or interval or limit:
                 self.diagnostics.unsupported.add("Object request options")
@@ -196,21 +194,13 @@ class Session:
             if decode_string(body[4:]).lower() == "simstart":
                 self.send(4, struct.pack("<3I", 0, event, 0))
         elif call == 15:
-            request, definition, _, _ = struct.unpack("<4I", body)
-            self.send(9, struct.pack("<7I", request, 0, definition, 0, 0, 0, 0))
-        elif call == 0x49:
-            list_type, request = struct.unpack("<2I", body)
-            payload = airport_list() if list_type == 0 else b""
-            self.send(18, struct.pack("<4I", request, int(bool(payload)), 0, 1) + payload)
-        elif call == 0x45:
-            definition, = struct.unpack_from("<I", body)
-            self.facility_definitions[definition].append(decode_string(body[4:]).upper())
-        elif call == 0x46:
-            definition, request = struct.unpack_from("<2I", body)
-            if decode_string(body[8:24]).upper() == "KPAE":
-                for payload in facility_data(request, self.facility_definitions.get(definition, [])):
-                    self.send(28, payload)
-            self.send(29, struct.pack("<I", request))
+            self.traffic_data(body)
+        elif call in (0x49, 0x45, 0x46):
+            for kind, payload in self.facilities.replies(call, body, self.aircraft.icao, self.aircraft.airport, self.diagnostics.airport_layouts if self.diagnostics.ground else None):
+                self.send(kind, payload)
+        elif call == 0x4F:
+            # Optional cockpit B: variable discovery. LocalTC ignores empty lists.
+            self.diagnostics.input_enumerations += 1
         elif call not in (6, 7, 9):
             self.diagnostics.unsupported.add(f"0x{call:02x}")
             self.warn(f"Unsupported call 0x{call:02x}")
@@ -244,7 +234,9 @@ async def serve_client(reader: asyncio.StreamReader, session: Session) -> None:
     except (ValueError, struct.error) as exc:
         LOG.warning("Invalid client request: %s", exc)
     finally:
-        session.diagnostics.clients.pop(id(session), None)
+        client = session.diagnostics.clients.pop(id(session), None)
+        if client is not None:
+            session.diagnostics.record(f"Disconnected  {client}")
         periodic.cancel()
         await asyncio.gather(periodic, return_exceptions=True)
         writer.close()

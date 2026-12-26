@@ -4,7 +4,7 @@ from dataclasses import dataclass, fields
 import math
 import time
 
-from .airport import ELEVATION, LENGTH, WIDTH, FREQUENCIES, local_position
+from .airport import PACKS
 
 
 @dataclass
@@ -28,7 +28,15 @@ class Aircraft:
     engine_running: bool = True
     parking_brake: bool = False
 
+    icao: str = "KPAE"
+
+    @property
+    def airport(self):
+        return PACKS.get(self.icao)
+
     def validate(self) -> None:
+        if self.airport is None:
+            raise ValueError("Unknown airport pack")
         limits = {
             "latitude": (-90, 90), "longitude": (-180, 180),
             "altitude": (-1500, 60000), "field_elevation": (-1500, 15000),
@@ -73,16 +81,19 @@ class Aircraft:
         self.latitude = math.degrees(new_lat)
         self.longitude = (math.degrees(new_lon) + 180) % 360 - 180
         self.altitude = max(self.field_elevation, self.altitude + self.climb_rate * seconds / 60)
+        if self.altitude >= 60000 and self.climb_rate > 0:
+            self.altitude = 60000
+            self.climb_rate = 0
         if self.altitude == self.field_elevation and self.climb_rate < 0:
             self.climb_rate = 0
 
     def values(self) -> dict[str, float | int | str]:
         agl = self.altitude - self.field_elevation
-        along, right = local_position(self.latitude, self.longitude)
-        on_runway = (agl == 0 and abs(self.field_elevation - ELEVATION) < 1
-                     and abs(along) <= LENGTH / 2 and abs(right) <= WIDTH / 2)
-        com1_kind = next((name for _, mhz, name in FREQUENCIES if abs(self.com1 - mhz) < .0001), "")
-        if math.hypot(along, right) > 25 * 1852:
+        pack = self.airport
+        on_runway = (agl == 0 and abs(self.field_elevation - pack.elevation) < 1
+                     and pack.on_runway(self.latitude, self.longitude))
+        com1_kind = next((name for _, mhz, name in pack.frequencies if abs(self.com1 - mhz) < .0001), "")
+        if math.hypot((self.latitude-pack.lat)*111320, (self.longitude-pack.lon)*111320*math.cos(math.radians(pack.lat))) > 25 * 1852:
             com1_kind = ""
         return {
             "PLANE LATITUDE": self.latitude,
@@ -96,17 +107,20 @@ class Aircraft:
             "ON ANY RUNWAY": int(on_runway),
             "VERTICAL SPEED": self.climb_rate,
             "PLANE HEADING DEGREES TRUE": self.heading % 360,
-            "PLANE HEADING DEGREES MAGNETIC": self.heading % 360,
+            "PLANE HEADING DEGREES MAGNETIC": (self.heading - pack.magvar) % 360,
             "GROUND VELOCITY": self.speed,
             "AIRSPEED INDICATED": self.speed,
             "TITLE": "VectorBench C172",
             "ATC ID": self.callsign,
+            "ATC AIRLINE": "",
+            "ATC FLIGHT NUMBER": "",
+            "GEAR CENTER POSITION": float(self.gear_down),
             "ATC TYPE": "Cessna",
             "ATC MODEL": "C172",
             "COM ACTIVE FREQUENCY:1": self.com1,
             "COM ACTIVE FREQUENCY:2": self.com2,
             "COM ACTIVE FREQ TYPE:1": com1_kind,
-            "COM ACTIVE FREQ IDENT:1": "KPAE" if com1_kind else "",
+            "COM ACTIVE FREQ IDENT:1": self.icao if com1_kind else "",
             "COM STANDBY FREQUENCY:1": 121.5,
             "COM TRANSMIT:1": int(self.tx_radio == 1),
             "COM TRANSMIT:2": int(self.tx_radio == 2),
@@ -125,7 +139,7 @@ class Aircraft:
             "ELECTRICAL MASTER BATTERY": 1,
             "AMBIENT WIND DIRECTION": 0,
             "AMBIENT WIND VELOCITY": 0,
-            "MAGVAR": 0,
+            "MAGVAR": pack.magvar,
             "KOHLSMAN SETTING HG:1": 29.92,
             "SEA LEVEL PRESSURE": 29.92,
             "AMBIENT VISIBILITY": 16000,
@@ -137,7 +151,8 @@ class Aircraft:
 
 
 class MotionClock:
-    def __init__(self, aircraft: Aircraft, clock=time.monotonic):
+    def __init__(self, aircraft: Aircraft, clock=time.monotonic, advance=None):
+        self.advance = advance or aircraft.advance
         self.aircraft = aircraft
         self.clock = clock
         self.previous = clock()
@@ -147,7 +162,7 @@ class MotionClock:
     def tick(self) -> None:
         now = self.clock()
         if self.running:
-            self.aircraft.advance((now - self.previous) * self.rate)
+            self.advance((now - self.previous) * self.rate)
         self.previous = now
 
     def set_running(self, running: bool) -> None:

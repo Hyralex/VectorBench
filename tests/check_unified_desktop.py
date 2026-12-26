@@ -1,0 +1,122 @@
+"""Exercise the default desktop map and automatic control changes without network."""
+import tkinter as tk
+from vectorbench.ui import Panel, Aircraft, Diagnostics
+from vectorbench.taxi import bearing
+
+for dpi in (96,120):
+    root=tk.Tk()
+    root.tk.call("tk","scaling",dpi/72)
+    panel=Panel(root,Aircraft(),Diagnostics(),0)
+    view=panel.ground
+    view.map.tiles=lambda *args:False
+    root.update()
+    view.render()
+    root.update()
+    model=view.model
+    aircraft=model.aircraft
+    canvas=view.canvas
+    assert view.controls.winfo_ismapped()
+    assert view.deck.winfo_ismapped()
+    assert all(b.winfo_ismapped() for b in view.config_buttons.values())
+    view.config_buttons["engine_running"].invoke()
+    assert not aircraft.engine_running
+    view.config_buttons["engine_running"].invoke()
+    assert aircraft.engine_running
+    view.config_buttons["gear_down"].invoke()
+    assert not aircraft.gear_down
+    view.config_buttons["gear_down"].invoke()
+    assert aircraft.gear_down
+    view.config_buttons["parking_brake"].invoke()
+    assert not aircraft.parking_brake
+    view.config_buttons["parking_brake"].invoke()
+    assert aircraft.parking_brake
+    view.config_buttons["parking_brake"].invoke()
+    assert not aircraft.parking_brake
+    view.rate_value.set("4×")
+    view.change_rate()
+    assert view.sim_rate==4
+    view.previous-=.05
+    view.keys.add("w")
+    view.tick()
+    assert aircraft.speed>1
+    view.keys.clear()
+    view.rate_value.set("1×")
+    view.change_rate()
+    model.restart()
+    root.update()
+    assert str(root.tk.call("focus"))==str(canvas)
+    canvas.event_generate("<KeyPress-Up>")
+    root.update()
+    assert "up" in view.keys
+    for _ in range(15):
+        view.previous-=.05
+        view.tick()
+    assert aircraft.speed>1
+    canvas.event_generate("<KeyRelease-Up>")
+    root.update()
+    assert not view.keys
+    heading = aircraft.heading
+    canvas.event_generate("<KeyPress-Left>")
+    for _ in range(6):
+        view.previous-=.05
+        view.tick()
+    canvas.event_generate("<KeyRelease-Left>")
+    assert aircraft.heading!=heading
+    assert view.deck.controls["heading"].selected==aircraft.heading
+    canvas.event_generate("<KeyPress-w>")
+    root.update()
+    assert "w" in view.keys
+    canvas.event_generate("<KeyRelease-w>")
+    root.update()
+    assert not view.keys
+    assert len(canvas.find_all())>10
+    runway=aircraft.airport.runways[0]
+    p,q=runway[:2]
+    start=(p[0]*.9+q[0]*.1,p[1]*.9+q[1]*.1)
+    model.reposition(*start,30)
+    view.render()
+    root.update()
+    assert model.mode=="Runway" and view.deck.winfo_ismapped()
+    assert not view.controls.winfo_ismapped()
+    view.select("heading",bearing(p,q))
+    view.deck.controls["speed"].command(140)
+    view.deck.controls["climb_rate"].command(800)
+    for _ in range(600):
+        model.advance(.1)
+        if model.mode=="Flight":break
+    view.render()
+    root.update()
+    assert model.mode=="Flight"
+    assert view.canvas is canvas
+    assert view.deck.winfo_ismapped()
+    assert view.deck.controls["speed"].selected==140
+    panel_size=view.tabs.winfo_geometry()
+    map_size=canvas.winfo_geometry()
+    view.tabs.select(view.setup)
+    root.update()
+    assert view.tabs.winfo_geometry()==panel_size
+    assert canvas.winfo_geometry()==map_size
+    assert view.entries["max_bank"].winfo_ismapped()
+    assert not any(b.winfo_ismapped() for b in view.config_buttons.values())
+    assert view.entries["takeoff_rate"].winfo_y()+view.entries["takeoff_rate"].winfo_height() < view.setup.winfo_height()
+    view.settings_path=None
+    view.entries["max_bank"].delete(0,"end")
+    view.entries["max_bank"].insert(0,"20")
+    view.entries["max_speed"].delete(0,"end")
+    view.entries["max_speed"].insert(0,"450")
+    view.entries["speed_rate"].delete(0,"end")
+    view.entries["speed_rate"].insert(0,"6")
+    view.entries["com1"].delete(0,"end")
+    view.entries["com1"].insert(0,"122.5")
+    view.apply_setup()
+    assert aircraft.com1==122.5
+    assert model.max_bank==20 and model.max_speed==450 and model.speed_rate==6
+    view.tabs.select(view.deck.master)
+    root.update()
+    view.render()
+    assert view.deck.controls["speed"].bounds[1]==450
+    assert panel.diagnostics.ground is aircraft
+    assert aircraft.altitude>aircraft.field_elevation
+    print("PASS",dpi,canvas.winfo_geometry(),model.mode,aircraft.speed,aircraft.altitude)
+    panel.close()
+    root.destroy()

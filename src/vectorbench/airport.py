@@ -1,5 +1,6 @@
-"""Synthetic KPAE training airport shared by the diagram, protocol and exercises."""
+"""Synthetic training airports shared by the diagram, protocol and exercises."""
 
+from dataclasses import dataclass
 import math
 import struct
 
@@ -8,7 +9,7 @@ METERS_PER_DEGREE = 111120.0
 HEADING, LENGTH, WIDTH = 340.0, 2700.0, 45.0
 FREQUENCIES = ((1, 128.65, "ATIS"), (5, 121.8, "Ground"), (6, 120.2, "Tower"),
                (7, 127.25, "Clearance"), (8, 124.675, "Approach"), (9, 124.675, "Departure"))
-# Along runway 34L (north positive), right of runway (east positive).
+# Shared layout, measured along the approach heading and to its right (metres).
 POINTS = ((-1250, 300, 1), (-1250, 150, 1), (-1250, 60, 2), (-1250, 0, 1),
           (0, 150, 1), (0, 60, 2), (0, 0, 1), (1250, 150, 1), (1250, 60, 2), (1250, 0, 1))
 PARKING = (-1250, 340)
@@ -19,23 +20,79 @@ PATHS = ((3, 0, 0, 0), (1, 0, 1, 0), (1, 1, 2, 1), (1, 2, 3, 1),
 TAXI_NAMES = ("A", "A1", "A2", "A3")
 
 
-def offset(along, right):
-    angle = math.radians(HEADING)
-    return (along * math.sin(angle) + right * math.cos(angle),
-            along * math.cos(angle) - right * math.sin(angle))
+@dataclass(frozen=True)
+class AirportPack:
+    """Fictional flat-field test layout. Coordinates are map anchors only."""
+
+    icao: str
+    region: str
+    lat: float
+    lon: float
+    elevation: float
+    heading: float
+    length: float
+    width: float
+    runway: str
+    reciprocal: str
+    frequencies: tuple = FREQUENCIES
+
+    magvar = 0.
+
+    def on_runway(self, lat, lon):
+        along, right = self.local_position(lat, lon)
+        return abs(along) <= self.length / 2 + 1e-6 and abs(right) <= self.width / 2 + 1e-6
+
+    @property
+    def threshold(self):
+        return -self.length / 2
+
+    @property
+    def intersections(self):
+        return self.threshold + 100, 0., -self.threshold - 100
+
+    @property
+    def parking(self):
+        return self.intersections[0], PARKING[1]
+
+    @property
+    def points(self):
+        scale = self.intersections[-1] / 1250
+        return tuple((along * scale, right, kind) for along, right, kind in POINTS)
+
+    def frequency(self, service):
+        return next(mhz for _, mhz, name in self.frequencies if name == service)
+
+    def offset(self, along, right):
+        angle = math.radians(self.heading)
+        return (along * math.sin(angle) + right * math.cos(angle),
+                along * math.cos(angle) - right * math.sin(angle))
+
+    def coordinates(self, along, right):
+        east, north = self.offset(along, right)
+        return (self.lat + north / METERS_PER_DEGREE,
+                self.lon + east / (METERS_PER_DEGREE * math.cos(math.radians(self.lat))))
+
+    def local_position(self, lat, lon):
+        east = (lon - self.lon) * METERS_PER_DEGREE * math.cos(math.radians(self.lat))
+        north = (lat - self.lat) * METERS_PER_DEGREE
+        angle = math.radians(self.heading)
+        return east * math.sin(angle) + north * math.cos(angle), east * math.cos(angle) - north * math.sin(angle)
 
 
-def coordinates(along, right):
-    east, north = offset(along, right)
-    return LAT + north / METERS_PER_DEGREE, LON + east / (METERS_PER_DEGREE * math.cos(math.radians(LAT)))
+KPAE = AirportPack("KPAE", "K1", LAT, LON, ELEVATION, HEADING, LENGTH, WIDTH, "34L", "16R")
+# NZ fixtures deliberately use synthetic geometry, elevations and test channels.
+NZHN = AirportPack("NZHN", "NZ", -37.867, 175.332, 170., 180., 2000., 40., "18", "36",
+                   ((1, 128.5, "ATIS"), (5, 121.7, "Ground"), (6, 119.5, "Tower"),
+                    (7, 127.5, "Clearance"), (8, 124.5, "Approach"), (9, 124.5, "Departure")))
+NZCH = AirportPack("NZCH", "NZ", -43.49, 172.53, 120., 20., 3200., 45., "02", "20",
+                   ((1, 128.9, "ATIS"), (5, 121.9, "Ground"), (6, 118.7, "Tower"),
+                    (7, 127.1, "Clearance"), (8, 124.1, "Approach"), (9, 124.1, "Departure")))
+PACKS = {pack.icao: pack for pack in (KPAE, NZHN, NZCH)}
 
-
-def local_position(lat, lon):
-    east = (lon - LON) * METERS_PER_DEGREE * math.cos(math.radians(LAT))
-    north = (lat - LAT) * METERS_PER_DEGREE
-    angle = math.radians(HEADING)
-    return east * math.sin(angle) + north * math.cos(angle), east * math.cos(angle) - north * math.sin(angle)
-
+# Keep the original KPAE helpers for standalone callers.
+offset = KPAE.offset
+coordinates = KPAE.coordinates
+local_position = KPAE.local_position
 
 # Wire field names and formats used by the LocalTC facilities interface.
 SCHEMAS = {
@@ -49,24 +106,35 @@ SCHEMAS = {
 }
 
 
-def airport_list():
-    return struct.pack("<6s3sddd", b"KPAE", b"K1", LAT, LON, ELEVATION * .3048)
+def airport_list(pack=KPAE):
+    return struct.pack("<6s3sddd", pack.icao.encode(), pack.region.encode(),
+                       pack.lat, pack.lon, pack.elevation * .3048)
 
 
-def records():
+def _runway_id(label):
+    return int(label[:2]), {"": 0, "L": 1, "R": 2, "C": 3}[label[2:]]
+
+
+def records(pack=KPAE):
+    if getattr(pack, "open_data", False):
+        return open_records(pack)
+    position = (pack.lat, pack.lon, pack.elevation * .3048)
+    end = _runway_id(pack.runway)
     return {
-        "AIRPORT": [(LAT, LON, ELEVATION * .3048, 0., b"KPAE - SYNTHETIC TRAINING", b"KPAE", b"K1")],
-        "RUNWAY": [(LAT, LON, ELEVATION * .3048, 160., LENGTH, WIDTH, 304.8, 4, 16, 2, 34, 1, b"", b"")],
-        "FREQUENCY": [(kind, round(mhz * 1e6), f"Synthetic {name}".encode()) for kind, mhz, name in FREQUENCIES],
-        "TAXI_POINT": [(kind, 0, *offset(along, right)) for along, right, kind in POINTS],
-        "TAXI_PARKING": [(2, 1, 1, 0, 1, 250., 10., *offset(*PARKING))],
-        "TAXI_PATH": [(kind, WIDTH if kind == 2 else 20., 34 if kind == 2 else 0,
-                       1 if kind == 2 else 0, start, end, name) for kind, start, end, name in PATHS],
+        "AIRPORT": [(*position, 0., f"{pack.icao} - SYNTHETIC TRAINING".encode(),
+                     pack.icao.encode(), pack.region.encode())],
+        "RUNWAY": [(*position, (pack.heading + 180) % 360, pack.length, pack.width, 304.8, 4,
+                    *_runway_id(pack.reciprocal), *end, b"", b"")],
+        "FREQUENCY": [(kind, round(mhz * 1e6), f"Synthetic {name}".encode())
+                      for kind, mhz, name in pack.frequencies],
+        "TAXI_POINT": [(kind, 0, *pack.offset(along, right)) for along, right, kind in pack.points],
+        "TAXI_PARKING": [(2, 1, 1, 0, 1, (pack.heading - 90) % 360, 10., *pack.offset(*pack.parking))],
+        "TAXI_PATH": [(kind, pack.width if kind == 2 else 20., end[0] if kind == 2 else 0,
+                       end[1] if kind == 2 else 0, start, finish, name) for kind, start, finish, name in PATHS],
         "TAXI_NAME": [(name.encode(),) for name in TAXI_NAMES],
     }
 
-
-def facility_data(request, definition):
+def facility_data(request, definition, pack=KPAE):
     """Yield data messages for the requested field order, then caller sends END."""
     groups = {}
     stack = []
@@ -81,7 +149,7 @@ def facility_data(request, definition):
             groups[stack[-1]].append(line)
     if stack or "AIRPORT" not in groups:
         return
-    data = records()
+    data = records(pack)
     unique = 1
     for kind, fields in groups.items():
         if kind not in SCHEMAS:
@@ -96,3 +164,40 @@ def facility_data(request, definition):
             yield struct.pack("<7I", request, unique, 0 if kind == "AIRPORT" else 1,
                               type_id, int(kind != "AIRPORT"), index, len(data[kind])) + payload
             unique += 1
+
+def open_records(pack):
+    import math
+    import re
+    rows = {key: [] for key in SCHEMAS}
+    rows["AIRPORT"].append((pack.lat,pack.lon,pack.elevation*.3048,-pack.magvar,
+                            pack.name.encode(),pack.icao.encode(),pack.region.encode()))
+    rows["FREQUENCY"] = [(kind,round(mhz*1e6),name.encode()) for kind,mhz,name in pack.frequencies]
+    indices, names = {}, {}
+    def index(point):
+        if point not in indices:
+            indices[point] = len(indices)
+            hold = any(math.dist(point,s)<2 for s in pack.stops)
+            rows["TAXI_POINT"].append((2 if hold else 1,0,point[0],-point[1]))
+        return indices[point]
+    for start,end,width,parking,name in pack.edges:
+        if name not in names:
+            names[name] = len(names)
+            rows["TAXI_NAME"].append((name.encode(),))
+        a = index(start)
+        if parking:
+            b = len(rows["TAXI_PARKING"])
+            digits = re.search(r"\d+",name)
+            rows["TAXI_PARKING"].append((2,1,1,0,int(digits.group()) if digits else b+1,0.,10.,end[0],-end[1]))
+        else:
+            b = index(end)
+        rows["TAXI_PATH"].append((3 if parking else 1,width,0,0,a,b,names[name]))
+    for a,b,width,primary,secondary in pack.runways:
+        if not all(re.fullmatch(r"\d{1,2}[LRC]?",s) for s in (primary,secondary)):
+            continue
+        centre = pack.coordinates((a[0]+b[0])/2,(a[1]+b[1])/2)
+        heading = math.degrees(math.atan2(b[0]-a[0],a[1]-b[1]))%360
+        def ident(s):
+            return int(re.match(r"\d+",s).group()), {"L":1,"R":2,"C":3}.get(s[-1],0)
+        rows["RUNWAY"].append((*centre,pack.elevation*.3048,heading,math.dist(a,b),width,304.8,4,
+                               *ident(primary),*ident(secondary),b"",b""))
+    return rows

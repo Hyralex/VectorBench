@@ -5,7 +5,7 @@ a = Analysis(
     ['src/vectorbench/desktop.py'],
     pathex=['src'],
     binaries=[],
-    datas=[],
+    datas=[("data/airports.sqlite", "data"), ("data/starter.sqlite", "data")],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

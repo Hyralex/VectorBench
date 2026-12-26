@@ -14,6 +14,13 @@ CACHE = Path(os.getenv("LOCALAPPDATA", Path.home())) / "VectorBench" / "tiles"
 MAX_LAT = 85.05112878
 
 
+def bearing(aircraft, lat, lon):
+    start, end, delta = map(math.radians, (aircraft.latitude, lat, lon - aircraft.longitude))
+    east = math.sin(delta) * math.cos(end)
+    north = math.cos(start) * math.sin(end) - math.sin(start) * math.cos(end) * math.cos(delta)
+    return math.degrees(math.atan2(east, north)) % 360
+
+
 def pixels(lat, lon, size):
     lat = max(-MAX_LAT, min(MAX_LAT, lat))
     y = math.asinh(math.tan(math.radians(lat)))
@@ -33,7 +40,7 @@ def fetch_tile(key):
         return path.read_bytes()
     request = urllib.request.Request(
         f"https://tile.openstreetmap.org/{zoom}/{x}/{y}.png",
-        headers={"User-Agent": "VectorBench/0.3.0 (+https://github.com/Hyralex/VectorBench)"})
+        headers={"User-Agent": "VectorBench/0.9.4 (+https://github.com/Hyralex/VectorBench)"})
     try:
         with urllib.request.urlopen(request, timeout=4) as response:
             data = response.read(1048576)
@@ -54,7 +61,8 @@ def fetch_tile(key):
 
 
 class MovingMap:
-    def __init__(self, canvas, place):
+    def __init__(self, canvas, place, fly=None):
+        self.fly = fly
         self.canvas = canvas
         self.place = place
         self.pool = ThreadPoolExecutor(max_workers=2)
@@ -73,6 +81,9 @@ class MovingMap:
         self.location.pack()
         self.move = ttk.Button(self.menu, text="Move aircraft here", style="Accent.TButton")
         self.move.pack(fill="x")
+        self.vector = ttk.Button(self.menu, text="Fly heading toward here")
+        if fly:
+            self.vector.pack(fill="x", pady=(5, 0))
         canvas.bind("<MouseWheel>", lambda e: self.scale(1 if e.delta > 0 else -1, e))
         canvas.bind("<Button-1>", self.begin_drag)
         canvas.bind("<B1-Motion>", self.pan)
@@ -83,7 +94,7 @@ class MovingMap:
         canvas.tag_bind("credit", "<Button-1>", lambda e: webbrowser.open("https://www.openstreetmap.org/copyright"))
 
     def dismiss(self, event):
-        if event.widget != self.move:
+        if event.widget not in (self.move, self.vector):
             self.menu.place_forget()
 
     def follow(self):
@@ -107,7 +118,7 @@ class MovingMap:
                                       top + self.canvas.winfo_height()/2 + y - event.y, size)
 
     def scale(self, step, event=None):
-        zoom = max(3, min(17, self.zoom + step))
+        zoom = max(3, min(19, self.zoom + step))
         if not self.view or zoom == self.zoom:
             return
         self.menu.place_forget()
@@ -129,6 +140,10 @@ class MovingMap:
         lat, lon = coordinates(left + event.x, top + event.y, size)
         self.location.configure(text=f"{lat:.5f}°, {lon:.5f}°")
         self.move.configure(command=lambda: self.place(lat, lon))
+        def vector():
+            self.menu.place_forget()
+            self.fly(lat, lon)
+        self.vector.configure(command=vector)
         self.menu.update_idletasks()
         x = min(event.x, self.canvas.winfo_width() - self.menu.winfo_reqwidth())
         y = min(event.y, self.canvas.winfo_height() - self.menu.winfo_reqheight())
@@ -162,7 +177,7 @@ class MovingMap:
                     self.pending[key] = self.pool.submit(fetch_tile, key)
         return missing
 
-    def draw(self, a):
+    def draw(self, a, guidance=None, traffic=None, overlay=None):
         c = self.canvas
         now = time.monotonic()
         w, h = c.winfo_width(), c.winfo_height()
@@ -197,22 +212,31 @@ class MovingMap:
                 self.track.append(point)
                 self.track = self.track[-600:]
             self.last_track = now
-        points = []
-        for lat, lon in self.track:
+        def project(lat, lon):
             if mapped:
                 tx, ty = pixels(lat, lon, size)
-                points.extend((x + (tx-cx+size/2) % size - size/2, y + ty-cy))
-            else:
-                scale = min(w, h) / 13 * 60
-                points.extend((x + ((lon-a.longitude+180) % 360-180)*scale*math.cos(math.radians(a.latitude)),
-                               y - (lat-a.latitude)*scale))
-        if mapped:
-            ax, ay = pixels(a.latitude, a.longitude, size)
-            x += (ax-cx+size/2) % size - size/2
-            y += ay-cy
-        if points:
-            c.create_line(*points, x, y, fill="#086faf", width=4)
-            c.create_line(*points, x, y, fill="#56ecff", width=2)
+                return x + (tx-cx+size/2) % size - size/2, y + ty-cy
+            scale = min(w, h) / 13 * 60
+            return (x + ((lon-a.longitude+180) % 360-180)*scale*math.cos(math.radians(a.latitude)),
+                    y - (lat-a.latitude)*scale)
+
+        if overlay and mapped:
+            overlay(project, size)
+        points = [project(*p) for p in self.track[-90:]] + [project(a.latitude, a.longitude)]
+        for offset, color in enumerate(("#315973", "#3685a0", "#53c6df", "#6af0ff")):
+            segment = points[offset*len(points)//4:(offset+1)*len(points)//4+1]
+            if len(segment) > 1:
+                c.create_line(*segment, fill=color, width=2)
+        if traffic:
+            tx, ty = project(traffic.latitude, traffic.longitude)
+            c.create_polygon(tx, ty-6, tx+6, ty, tx, ty+6, tx-6, ty, fill="#ff8eb6", outline="#121722")
+            c.create_text(tx+10, ty, text=f"{traffic.callsign}  {traffic.altitude:.0f} ft", anchor="w",
+                          fill="#ff8eb6", font=("Segoe UI", 10, "bold"))
+        x, y = points[-1]
+        if guidance:
+            angle = math.radians(guidance.heading)
+            c.create_line(x, y, x+180*math.sin(angle), y-180*math.cos(angle),
+                          dash=(6, 5), fill="#60f2ff", width=2, arrow="last")
         angle = math.radians(a.heading)
         sin, cos = math.sin(angle), math.cos(angle)
         plane = []

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "aircraft": {"altitude": 3500, "heading": 270, "speed": 110},
+  "duration": 180,
+  "events": [
+    {"at": 0, "action": "guided"},
+    {"at": 0, "action": "heading", "value": 330},
+    {"at": 0, "action": "speed", "value": 130},
+    {"at": 0, "action": "altitude", "value": 5500},
+    {"at": 0, "action": "climb_rate", "value": 800},
+    {"at": 5, "action": "com1", "value": 120.2},
+    {"at": 20, "action": "traffic", "value": true}
+  ],
+  "expect": {"heading": 330, "altitude": 5500, "climb_rate": 0, "speed": 130, "com1": 120.2}
+}
