@@ -1,0 +1,104 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VectorBench • Flight deck study</title>
+<style>
+*{box-sizing:border-box}body{background:#08131e;color:#edf6fc;font:15px system-ui;margin:5vh auto;padding:0 16px;max-width:1150px}header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+h1{font-size:23px}small,label,footer,p{color:#aac3d6;font-size:13px}main{display:grid;grid-template-columns:1fr 410px;gap:14px}section,article{background:#112333;border:1px solid #304657;border-radius:14px;padding:16px}section{display:grid;place-items:center;position:relative;overflow:hidden;background:#0c1b27}#plot{width:100%}section label{position:absolute;top:16px;left:16px}
+button,select{background:#20394d;border:1px solid #41617a;color:white;border-radius:7px;padding:9px 14px;font:inherit;cursor:pointer}button:hover{border-color:#5de5c5}#run{background:#5de5c5;color:#102031;font-weight:700;min-width:84px}
+b,output{color:#5de5c5}output,strong{display:block;font:bold 20px Consolas,monospace;margin:8px 0}article{text-align:center}#modes{font:bold 14px Consolas;letter-spacing:1px;background:#081822;border-radius:6px;padding:12px}
+.instruments{display:grid;grid-template-columns:65px 1fr 65px;margin:20px 0 10px;align-items:center}input{writing-mode:vertical-lr;direction:rtl;height:183px;accent-color:#5de5c5;cursor:pointer}#att{width:100%}.knob{border-radius:50%;width:73px;height:73px;background:radial-gradient(#284358 45%,#0a1621 50%,#425b70 70%);border:2px dashed #7f98a9;cursor:ns-resize;touch-action:none;font-size:23px}
+.knobs{display:grid;grid-template-columns:1fr 1fr 1fr;border-top:1px solid #304657;padding-top:15px;align-items:center}#step{padding:5px;font-size:13px}footer{margin-top:14px}p{line-height:1.6} @media(max-width:800px){main{grid-template-columns:1fr}section{max-height:320px}#plot{max-width:320px}}
+</style>
+<header><h1>VectorBench <small> / Guided flight study</small></h1><div class="row"><b id="time"></b><select id="rate" aria-label="Time scale"><option value="1">1×</option><option value="2">2×</option><option value="4" selected>4×</option></select><button id="reset">Reset</button><button id="run">Run</button></div></header>
+<main><section><label>FOLLOW　 /　 NORTH UP　 /　 1 NM RINGS</label><canvas id="plot" width="600" height="560"></canvas></section>
+<article><div id="modes"></div>
+<div class="instruments">
+<div><label for="ias">IAS · kt</label><output id="si"></output><input type="range" id="ias" min="40" max="300" step="5" value="130"><strong id="ai"></strong></div>
+<div><label>ALT · ft MSL</label><output id="sa"></output><strong id="aa" style="font-size:30px"></strong><canvas id="att" width="240" height="190"></canvas></div>
+<div><label for="vs">VS · fpm</label><output id="sv"></output><input type="range" id="vs" min="-3000" max="3000" step="100" value="800"><strong id="av"></strong></div>
+</div>
+<div class="knobs"><div><label>HDG</label><output id="sh"></output><button class="knob" id="hdg" aria-label="Heading">↕</button></div>
+<div><button id="level">Level</button><p>ALT STEP</p><button id="step">100 ft</button></div>
+<div><label>ALT</label><output id="altSel"></output><button class="knob" id="alt" aria-label="Altitude">↕</button></div></div>
+</article></main>
+<footer><span><b>● Selected</b>　 <span style="color:white">● Actual</span>　 /　 Standalone preview · synthetic data</span><span>Drag knobs vertically or scroll · Right-click ALT to change step</span></footer>
+<p>Press Run to fly the preset clearance. Try a lower altitude, then press Level mid-descent. A VS selection away from the target cancels altitude capture. Dial a new altitude to resume capture.</p>
+<script>
+const $=id=>document.getElementById(id), D=Math.PI/180, wrap=n=>(n%360+360)%360, diff=(a,b)=>180-wrap(b-a+180), clamp=(v,m)=>Math.max(-m,Math.min(m,v)), slew=(v,t,d)=>v+clamp(t-v,d), fmt=h=>String(wrap(Math.round(h))).padStart(3,'0')+'°', signed=v=>(Math.round(v)>0?'+':'')+Math.round(v)
+let h,a,v,s,H,A,V,S,bank,x,y,trail,elapsed,running,step,mag,cap,leveling
+function reset(){
+ h=270;a=3500;v=0;s=110;H=330;A=5500;V=mag=800;S=130;bank=x=y=elapsed=0;trail=[[0,0]];running=cap=leveling=false;step=100
+ $('ias').value=S;$('vs').value=V
+}
+reset()
+$('reset').onclick=reset;$('run').onclick=()=>running=!running
+$('ias').oninput=e=>S=+e.target.value
+function level(){A=null;leveling=true;V=0;$('vs').value=0}
+$('level').onclick=level
+$('vs').onchange=e=>{V=+e.target.value;if(!V)return level();mag=Math.abs(V);leveling=false;if(A!==null&&(A-a)*V<=0)A=null}
+$('step').onclick=()=>step=1100-step
+$('alt').oncontextmenu=e=>{e.preventDefault();$('step').click()}
+for(const id of ['hdg','alt']){
+ const el=$(id)
+ function turn(n){
+ if(id==='hdg'){H=wrap(H+n);return}
+ let base=(A??a)/step
+ A=Math.max(600,Math.min(60000,((n>0?Math.floor(base):Math.ceil(base))+n)*step))
+ if(A===a)return level()
+ leveling=false;V=mag*Math.sign(A-a);$('vs').value=V
+ }
+ let start
+ el.onwheel=e=>{e.preventDefault();turn(-Math.sign(e.deltaY))}
+ el.onpointerdown=e=>{if(e.button===0){start=e.clientY;el.setPointerCapture(e.pointerId)}}
+ el.onpointermove=e=>{if(!el.hasPointerCapture(e.pointerId))return;let n=Math.trunc((start-e.clientY)/4);if(n){turn(n);start-=4*n}}
+ el.onkeydown=e=>{if(e.key.startsWith('Arrow')){e.preventDefault();turn(['ArrowUp','ArrowRight'].includes(e.key)?1:-1)}else if(id==='alt'&&e.key===' '){e.preventDefault();$('step').click()}}
+}
+function advance(dt){
+ let err=diff(H,h),old=s
+ s=slew(s,S,(S>s?2:3)*dt)
+ const rate=b=>clamp(9.81*Math.tan(b*D)/(s*.514444)/D,3)
+ let lead=rate(bank)*Math.abs(bank)/16
+ bank=slew(bank,clamp(2*(err-lead),25),8*dt)
+ let dh=rate(bank)*dt
+ if((Math.abs(err)<.15&&Math.abs(bank)<.5)||(dh*err>0&&Math.abs(dh)>=Math.abs(err))){dh=err;bank=0}
+ let mid=(h+dh/2)*D;h=wrap(h+dh)
+ x+=Math.sin(mid)*(s+old)*dt/7200;y-=Math.cos(mid)*(s+old)*dt/7200
+ if(Math.floor(elapsed+dt)>Math.floor(elapsed))trail.push([x,y])
+ elapsed+=dt
+ let limit=A===null?Infinity:Math.sqrt(36000*Math.abs(A-a)),prev=v
+ cap=limit<Math.abs(V)
+ v=slew(v,clamp(V,limit),300*dt)
+ let da=(prev+v)*dt/120
+ if(A!==null&&V!==0&&(A-a)*da>=0&&Math.abs(da)>=Math.abs(A-a)){a=A;v=V=0;cap=false;$('vs').value=0}
+ else a+=da
+ if(leveling&&!v){A=a;leveling=false}
+ if(a<=600||a>=60000){a=A=Math.max(600,Math.min(60000,a));v=V=0;$('vs').value=0;if(a===600)running=false}
+}
+const cyan='#5de5c5',white='#f5fbff'
+function draw(){
+ let put=(id,t)=>$(id).textContent=t
+ put('run',running?'Hold':'Run');put('time',(running?'RUN ':'HELD ')+Math.floor(elapsed)+' s');put('step',step+' ft')
+ put('si',S);put('ai',Math.round(s));put('sv',signed($('vs').value));put('av',signed(v));put('aa',Math.round(a).toLocaleString('en-US'));put('sa',A===null?'—':Math.round(A).toLocaleString('en-US'));put('altSel',$('sa').textContent);put('sh',fmt(H))
+ let err=diff(H,h)
+ put('modes',(Math.abs(err)<.1?'HDG HOLD':err>0?'TURN R':'TURN L')+'  ·  '+(leveling?'LEVELING':A===null?'VS ONLY · NO ALT TARGET':!V?'ALT HOLD':cap?'ALT CAP':V>0?'CLIMB':'DESCENT'))
+ $('modes').style.color=A===null&&!leveling?'#ffcb69':cyan
+ let c=$('plot').getContext('2d')
+ function line(points,color,w=1){c.beginPath();points.forEach(p=>c.lineTo(...p));c.strokeStyle=color;c.lineWidth=w;c.stroke()}
+ function txt(t,x,y,color=white,size=14){c.fillStyle=color;c.textAlign='center';c.font='bold '+size+'px Consolas';c.fillText(t,x,y)}
+ c.clearRect(0,0,600,560);c.save();c.translate(300,280)
+ for(let i=1;i<=5;i++){c.beginPath();c.arc(0,0,i*58,0,7);c.strokeStyle='#254255';c.stroke()}
+ for(let i=0;i<360;i+=30){line([[0,-223],[0,-232]],'#648193');c.rotate(30*D)}
+ txt('N',0,-241);txt('E',248,5);txt('W',-248,5);txt('S',0,254)
+ line(trail.slice(-500).map(([u,w])=>[(u-x)*58,(w-y)*58]),'#7bafcf',3)
+ c.rotate(H*D);c.setLineDash([7,6]);line([[0,0],[0,-215]],cyan,2);c.setLineDash([]);c.rotate((h-H)*D)
+ line([[0,-16],[0,13]],white,4);line([[-15,4],[0,-3],[15,4]],white,3);line([[-6,13],[6,13]],white,3);c.restore()
+ c=$('att').getContext('2d');c.clearRect(0,0,240,190);c.save();c.translate(120,70);c.beginPath();c.arc(0,0,66,0,7);c.clip();c.rotate(-bank*D);c.fillStyle='#306994';c.fillRect(-80,-80,160,80);c.fillStyle='#86593f';c.fillRect(-80,0,160,80);line([[-70,0],[70,0]],white,2);c.restore()
+ line([[73,70],[102,70],[110,79],[120,70],[130,79],[138,70],[167,70]],'#ffd36f',3)
+ txt('BANK ONLY',120,38);txt(Math.abs(Math.round(bank))+'°',120,110)
+ for(let k=-5;k<=5;k++){let u=120+(k*10-h%10)*2;line([[u,147],[u,154]],'#9fb9cc')}
+ txt('▼',120+clamp(err*2,109),155,cyan);txt(fmt(h),120,184,white,24)
+}
+let last=performance.now()
+function frame(now){let dt=Math.min(.25,(now-last)/1000)*$('rate').value;last=now;if(running)while(dt>0){let d=Math.min(dt,.05);advance(d);dt-=d}draw();requestAnimationFrame(frame)}
+requestAnimationFrame(frame)
+</script></html>
+

@@ -300,6 +300,7 @@ class Panel(Simulation):
         self.map.pool.shutdown(wait=False, cancel_futures=True)
         self.ground.map.pool.shutdown(wait=False, cancel_futures=True)
         self.ground.worker.shutdown(wait=False, cancel_futures=True)
+        self.ground.route.close()
 
     def load_fields(self):
         self.baseline = {}

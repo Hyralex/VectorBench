@@ -27,7 +27,7 @@ def check(dpi):
         frame()
         assert g.active and not p.outer.winfo_ismapped()
         assert p.diagnostics.ground is g.taxi.aircraft
-        assert c.winfo_width() > 600 and c.winfo_height() > 500
+        assert c.winfo_width() > 600 and c.winfo_height() > 400 and g.profile.winfo_ismapped()
         assert len(c.find_all())>10
         assert g.airport.winfo_width() > 120
         print("Ground", dpi, "dpi", g.taxi.layout.icao, len(g.layouts), c.winfo_geometry())
@@ -51,12 +51,7 @@ def check(dpi):
         right.event_generate("<ButtonRelease-1>")
         frame()
         assert not g.pressed and 0 < (g.taxi.heading-heading)%360 < 40
-        g.free.invoke()
-        frame()
-        assert g.challenge and len(g.taxi.route)>1
-        g.free.invoke()
-        frame()
-        assert not g.challenge
+        assert not g.taxi.challenge and not g.taxi.route
         g.airport.focus_set()
         frame()
         g.airport.delete(0, "end")

@@ -19,6 +19,10 @@ from .mapview import MovingMap, pixels, coordinates
 from .unified import UnifiedFlight, ROTATION_SPEED
 from .guidance import heading_error
 from .deck import Deck
+from .profile import AltitudeProfile
+from .navcontrols import NavControls
+from .positions import PositionControls
+from .routeview import RouteView
 
 KEYS = {"a":"left","left":"left","w":"forward","up":"forward","d":"right","right":"right"}
 WINDOWS_KEYS = {0x41:"left",0x25:"left",0x57:"forward",0x26:"forward",0x44:"right",0x27:"right"}
@@ -70,7 +74,6 @@ class GroundView(ttk.Frame):
         self.pressed = None
         self.active = False
         self.text_input = False
-        self.challenge = False
         self.clock=time.monotonic
         self.previous = self.clock()
         self.real_climb_rate=0.
@@ -78,6 +81,7 @@ class GroundView(ttk.Frame):
         self.held = False
         self.sim_rate = 1.
         self.display_mode = None
+        self.last_profile_render = 0.
         self.destination = None
         self.updating = False
         header = ttk.Frame(self,padding=(14,8))
@@ -141,8 +145,6 @@ class GroundView(ttk.Frame):
             button.bind("<ButtonPress-1>",lambda e,k=key:self.press(k))
             button.bind("<ButtonRelease-1>",self.release)
             self.buttons[key] = button
-        self.free = ttk.Button(instruments,text="Challenge",command=self.toggle_game)
-        self.free.pack(side="bottom",pady=3)
         self.setup = ttk.Frame(self.tabs,padding=8)
         self.tabs.add(self.setup,text="Setup")
         self.setup.columnconfigure(1,weight=1)
@@ -171,8 +173,12 @@ class GroundView(ttk.Frame):
         ttk.Label(self.setup,text="Hold before editing position or motion.",foreground="#a9c5d4").grid(row=len(self.fields)+1,columnspan=2,sticky="w")
         self.baseline={}
         self.tabs.bind("<<NotebookTabChanged>>",self.tab_changed)
-        self.canvas = tk.Canvas(body,bg="#152a38",highlightthickness=0,takefocus=True)
-        self.canvas.pack(side="left",fill="both",expand=True)
+        left = ttk.Frame(body)
+        left.pack(side="left",fill="both",expand=True)
+        self.profile = AltitudeProfile(left,self)
+        self.profile.pack(side="bottom",fill="x")
+        self.canvas = tk.Canvas(left,bg="#152a38",highlightthickness=0,takefocus=True)
+        self.canvas.pack(fill="both",expand=True)
         self.map = MovingMap(self.canvas,self.pick_world)
         self.map.online = True
         self.map.zoom = 18
@@ -186,6 +192,23 @@ class GroundView(ttk.Frame):
         root.bind("<FocusOut>",self.lost_focus,add="+")
         root.bind("<Map>",self.mapped,add="+")
         self.load("NZAA" if "NZAA" in self.layouts else next(iter(self.layouts)))
+        self.route = RouteView(self.tabs, self)
+        self.tabs.insert(1, self.route, text="Flight plan")
+        self.navcontrols = NavControls(instruments, self)
+        self.positions = PositionControls(self.setup, self)
+        self.positions.grid(row=len(self.fields)+2, columnspan=2, sticky="ew", pady=4)
+
+    def replace_plan(self, plan):
+        nav = self.model.nav
+        if nav.index is not None:
+            self.tick()
+            confirmed = messagebox.askyesno("Replace flight plan",
+                "Disconnect route tracking and replace the flight plan?", parent=self)
+            self.previous = self.clock()
+            if not confirmed:
+                return False
+            nav.disconnect()
+        return True
 
     unified_controls = True
     exercise = None
@@ -263,6 +286,8 @@ class GroundView(ttk.Frame):
     def toggle_hold(self):
         self.tick()
         self.held = not self.held
+        if self.held:
+            self.model.history.record(self.aircraft)
         self.hold.configure(text="Resume" if self.held else "Hold")
         self.stop()
 
@@ -312,6 +337,10 @@ class GroundView(ttk.Frame):
             self.select_airport(self.database.nearest(lat,lon))
 
     def select_airport(self,code):
+        if self.model.nav.approach and code != self.model.nav.approach.layout.icao:
+            self.deck.error = "Disconnect APP before changing the destination."
+            self.airport.set(self.names[self.model.nav.approach.layout.icao])
+            return
         if code in self.layouts:
             if self.model.mode == "Flight":
                 self.destination = self.layouts[code]
@@ -326,27 +355,36 @@ class GroundView(ttk.Frame):
             self.pending = (code,self.worker.submit(self.database.download,code))
 
     def load(self,code):
-        self.keys.clear()
-        self.pressed = None
         limits = self.model.limits() if hasattr(self,"model") else self.saved_limits
         try:
-            self.model = UnifiedFlight(self.layouts[code],limits)
+            model = UnifiedFlight(self.layouts[code],limits)
         except (TypeError,ValueError):
-            self.model = UnifiedFlight(self.layouts[code])
+            model = UnifiedFlight(self.layouts[code])
+        self.install_model(model)
+
+    def install_model(self, model, held=False):
+        self.stop()
+        history = self.model.history if hasattr(self, "model") else None
+        self.model = model
+        code = self.taxi.layout.icao
+        if history is not None:
+            self.model.history = history
+            history.relocate(self.aircraft)
+        self.map.history = self.model.history
         self.destination = None
-        self.taxi.challenge = self.challenge
         self.display_mode = None
         if self.active:
             self.diagnostics.ground = self.model.aircraft
         self.airport.set(self.names[code])
         self.channels = {f"{name}  {freq:.3f}":freq for _,freq,name in self.taxi.layout.frequencies}
         self.radio.configure(values=list(self.channels))
-        self.map.zoom = 18
-        self.map.track.clear()
-        self.held = False
+        self.map.zoom = 12 if model.mode == "Flight" else 18
+        self.held = held
         self.previous = self.clock()
         self.real_climb_rate=self.real_turn_rate=0.
-        self.hold.configure(text="Hold")
+        self.hold.configure(text="Resume" if held else "Hold")
+        if held:
+            self.profile.fit()
         self.follow()
         self.read_setup()
 
@@ -357,21 +395,26 @@ class GroundView(ttk.Frame):
 
     def restart(self):
         self.stop()
+        self.destination = None
+        self.airport.set(self.names[self.taxi.layout.icao])
+        self.map.clear_ruler()
         self.model.restart()
         self.previous=self.clock()
         self.real_climb_rate=self.real_turn_rate=0.
         self.display_mode = None
-        self.map.track.clear()
+        self.profile.fit()
         self.map.zoom = 18
         self.follow()
 
-    def toggle_game(self):
-        self.challenge = not self.challenge
-        self.taxi.challenge = self.challenge
-        self.free.configure(text="Free taxi" if self.challenge else "Challenge")
-        if self.challenge:
-            self.taxi.new_goal()
-        self.canvas.focus_set()
+    def clear_trail(self):
+        self.tick()
+        confirmed = messagebox.askyesno("Clear flight history", "Clear the map trail and altitude history?", parent=self)
+        self.previous = self.clock()
+        if confirmed:
+            self.model.history.reset(self.aircraft)
+            self.map._trail_cache = None
+            self.profile.fit()
+            self.canvas.focus_set()
 
     def stop(self,event=None):
         self.keys.clear()
@@ -394,7 +437,7 @@ class GroundView(ttk.Frame):
         if event.type == tk.EventType.KeyRelease:
             self.keys.discard(name)
             return "break" if self.active and self.model.mode=="Ground" else None
-        if not self.active or self.model.mode!="Ground":
+        if not self.active or self.model.mode!="Ground" or self.tabs.index("current") != 0:
             return
         if isinstance(event.widget,(ttk.Entry,ttk.Combobox,tk.Entry)) or event.state & 12:
             return
@@ -420,9 +463,11 @@ class GroundView(ttk.Frame):
             self.model.select("speed",0)
 
     def tab_changed(self,event):
+        self.stop()
         if self.tabs.select()==str(self.setup):
-            self.stop()
             self.refresh_setup()
+        elif hasattr(self, "route") and self.tabs.select() == str(self.route):
+            self.route.user.focus_set()
         elif hasattr(self,"model"):
             self.canvas.focus_set()
 
@@ -467,6 +512,8 @@ class GroundView(ttk.Frame):
                 guidance=None
             if limit_changes:
                 self.model.configure_limits(**limits)
+            if motion & changes.keys():
+                self.model.nav.disconnect()
             self.aircraft.apply(candidate)
             if motion & changes.keys():
                 self.model.guidance=guidance
@@ -481,7 +528,8 @@ class GroundView(ttk.Frame):
                 self.model.sync_taxi()
                 self.model.update_mode()
                 self.display_mode=None
-                self.map.track.clear()
+                if {"latitude","longitude","altitude"} & changes.keys():
+                    self.model.history.relocate(self.aircraft)
                 self.follow()
             if limit_changes and self.settings_path:
                 try:
@@ -498,7 +546,7 @@ class GroundView(ttk.Frame):
         now = self.clock()
         dt,self.previous = max(0.,now-self.previous),now
         active = {KEYS[k] for k in self.keys}
-        if self.active and self.model.mode=="Ground" and not self.text_input:
+        if self.active and self.model.mode=="Ground" and not self.text_input and self.tabs.index("current") == 0:
             active.update(foreground_keys())
         if self.pressed:
             active.add(self.pressed)
@@ -513,13 +561,14 @@ class GroundView(ttk.Frame):
             if self.destination and self.model.mode=="Flight":
                 a = self.model.aircraft
                 x,y = self.destination.xy(a.latitude,a.longitude)
-                if math.hypot(x,y)<5000 and a.altitude>self.destination.elevation:
+                if self.taxi.layout is not self.destination and math.hypot(x,y)<5000 and a.altitude>self.destination.elevation:
                     self.model.arrive_at(self.destination)
-                    self.destination = None
-                    self.channels = {f"{name}  {freq:.3f}":freq for _,freq,name in self.taxi.layout.frequencies}
-                    self.radio.configure(values=list(self.channels))
         else:
             self.real_climb_rate=self.real_turn_rate=0.
+        if self.destination is self.taxi.layout:
+            self.destination = None
+            self.channels = {f"{name}  {freq:.3f}":freq for _,freq,name in self.taxi.layout.frequencies}
+            self.radio.configure(values=list(self.channels))
 
     def overlay(self,project,size):
         c = self.canvas
@@ -565,13 +614,6 @@ class GroundView(ttk.Frame):
                     for q in layout.stops:
                         x,y=point(q)
                         c.create_line(x-5,y,x+5,y,fill="#ff8979",width=3)
-                if layout is self.taxi.layout and self.challenge and self.model.mode=="Ground":
-                    route=self.taxi.route
-                    for a,b in zip(route,route[1:]):
-                        line(a,b,"#70eed1",3)
-                    if len(route)>1:
-                        x,y=point(self.taxi.goal)
-                        c.create_oval(x-12,y-12,x+12,y+12,outline="#70eed1",width=3)
         if self.database:
             count=0
             left,top,size = self.map.view
@@ -593,7 +635,21 @@ class GroundView(ttk.Frame):
                     if count>=250:
                         break
 
+        self.route.draw(project, size)
+        approach = self.model.nav.approach
+        if approach:
+            marks = []
+            for miles in (0, 3, 5, 10, 15):
+                lat, lon, _ = approach.position(miles)
+                px, py = project(lat, lon)
+                marks.append((px, py))
+                if miles and zoom >= 10:
+                    c.create_oval(px-3, py-3, px+3, py+3, fill="white", outline="#142738")
+                    c.create_text(px+6, py, anchor="w", text=f"{miles} NM", fill="white")
+            c.create_line(*marks, fill="#64ffc4", width=2, dash=(6, 4))
+
     def render(self):
+        self.route.poll()
         if self.pending and self.pending[1].done():
             code,future=self.pending
             self.pending=None
@@ -611,15 +667,22 @@ class GroundView(ttk.Frame):
             self.keys.clear()
             self.pressed=None
             self.controls.pack_forget()
-            self.free.pack_forget()
+            self.navcontrols.pack_forget()
+            if m.mode == "Flight":
+                self.navcontrols.pack(side="bottom", fill="x")
             if m.mode=="Ground":
                 self.controls.pack(side="bottom",fill="x")
-                self.free.pack(side="bottom",pady=3)
             if m.mode=="Flight" and previous=="Runway" and self.map.center is None:
                 self.map.zoom=14
             self.canvas.focus_set()
         self.map.draw(a,self.guidance,overlay=self.overlay)
+        now = self.clock()
+        if now - self.last_profile_render >= .5:
+            self.profile.render()
+            self.last_profile_render = now
         self.deck.render()
+        if m.mode == "Flight":
+            self.navcontrols.render()
         self.refresh_configuration()
         if self.tabs.select()==str(self.setup):
             self.refresh_setup()
@@ -633,10 +696,12 @@ class GroundView(ttk.Frame):
                 "Flight":f"Real-time VS {self.real_climb_rate:+.0f} ft/min · Turn {self.real_turn_rate:+.1f}°/s"}[m.mode]
         if self.held:
             hint="Held · Resume to continue"
+        elif m.nav.status.startswith("Go-around"):
+            hint=m.nav.status
+        elif m.mode == "Runway" and m.speed == 0 and a.speed > 0:
+            hint = "Braking · Runway rollout"
         elif self.pending:
             hint=f"Downloading {self.pending[0]}…"
-        elif m.mode=="Ground" and self.challenge:
-            hint = "Checkpoint reached — click Challenge twice for a new route" if self.taxi.won else f"Checkpoint {math.dist((self.taxi.x,self.taxi.y),self.taxi.goal):.0f} m"
         self.help.configure(text=hint)
         client=next(iter(self.diagnostics.clients.values()),"No client connected")
         self.connection.configure(text=f"{client[:23]}\nXPDR {a.squawk} · © OpenStreetMap")

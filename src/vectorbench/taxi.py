@@ -33,9 +33,9 @@ def project(p, a, b):
 
 
 class Taxi:
-    def __init__(self, layout):
+    def __init__(self, layout, *, challenge=True):
         self.layout = layout
-        self.challenge = True
+        self.challenge = challenge
         freq = next((mhz for kind, mhz, _ in layout.frequencies if kind == 5), None)
         if not freq:
             freq = next((mhz for kind, mhz, _ in layout.frequencies if kind == 6), 121.5)
@@ -64,7 +64,11 @@ class Taxi:
         self.trail.clear()
         self.trail.append(point)
         self.score = 0
-        self.new_goal(edge)
+        self.won = False
+        self.goal = None
+        self.route = []
+        if self.challenge:
+            self.new_goal(edge)
         target = self.route[1] if len(self.route) > 1 else max(edge[:2], key=lambda q: math.dist(q, point))
         self.heading = bearing(point, target)
         self.sync()

@@ -1,5 +1,8 @@
 """Exercise the default desktop map and automatic control changes without network."""
 import tkinter as tk
+from types import SimpleNamespace
+from vectorbench.flightplan import FlightPlan, Fix
+from vectorbench.navigation import runways
 from vectorbench.ui import Panel, Aircraft, Diagnostics
 from vectorbench.taxi import bearing
 
@@ -117,6 +120,62 @@ for dpi in (96,120):
     assert view.deck.controls["speed"].bounds[1]==450
     assert panel.diagnostics.ground is aircraft
     assert aircraft.altitude>aircraft.field_elevation
+    model.advance(20)
+    view.render()
+    profile=view.profile
+    profile.render()
+    assert profile.canvas.winfo_ismapped()
+    assert canvas.find_withtag("flight-trail")
+    assert profile.canvas.find_withtag("altitude-trail")
+    assert profile.canvas.find_withtag("profile-marker")
+    left,right,start,end=profile.bounds
+    profile.hover(SimpleNamespace(x=(left+right)/2))
+    assert view.map.inspected is profile.selected
+    view.render()
+    assert canvas.find_withtag("history-marker")
+    profile.zoom(SimpleNamespace(x=(left+right)/2,delta=120))
+    assert profile.bounds[3]-profile.bounds[2]<end-start
+    profile.follow()
+    assert profile.following and view.map.inspected is None
+    profile.fit()
+    assert profile.bounds[2]==0 and profile.bounds[3]==model.history.distance_nm
+    assert "NM" in profile.readout.cget("text")
+    height = canvas.winfo_height()
+    profile.toggle()
+    root.update()
+    assert canvas.winfo_height() > height and not profile.canvas.winfo_ismapped()
+    profile.toggle()
+    root.update()
+    view.route.set_plan(FlightPlan("ORIG", "DEST", (Fix("ORIG", -35, 179), Fix("DEST", -35, -179))))
+    view.render()
+    assert abs(view.map.center[1]) > 179 and canvas.find_withtag("route-leg")
+    view.navcontrols.buttons["Direct"].invoke()
+    assert model.nav.index == 1
+    view.navcontrols.buttons["AP off"].invoke()
+    assert not model.nav.active
+    layout = view.taxi.layout
+    runway = next(iter(runways(layout)))
+    view.positions.place(layout, runway, 5)
+    root.update()
+    view.render()
+    assert view.held and view.aircraft is panel.diagnostics.ground
+    view.navcontrols.buttons["APP"].invoke()
+    assert view.model.nav.approach.label == runway
+    view.model.advance(20)
+    view.render()
+    profile.render()
+    assert view.model.nav.loc and view.model.nav.gs
+    view.toggle_hold()
+    view.rate_value.set("8×")
+    view.change_rate()
+    view.previous -= 22
+    view.tick()
+    view.render()
+    root.update()
+    assert view.model.mode == "Runway" and view.aircraft.speed == 0
+    assert not view.navcontrols.winfo_ismapped()
+    view.restart()
+    assert len(view.model.history.samples)==1 and profile.selected is None
     print("PASS",dpi,canvas.winfo_geometry(),model.mode,aircraft.speed,aircraft.altitude)
     panel.close()
     root.destroy()

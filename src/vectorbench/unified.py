@@ -3,6 +3,8 @@
 import math
 from .taxi import Taxi, KNOT, MAX_TAXI_SPEED, project, bearing
 from .guidance import Guidance, heading_error
+from .history import FlightHistory
+from .navigation import BRAKING_RATE, Navigation
 
 ROTATION_SPEED = 110.0
 TAKEOFF_ACCELERATION = 12.0  # synthetic knots per second
@@ -10,9 +12,11 @@ TAKEOFF_ACCELERATION = 12.0  # synthetic knots per second
 
 class UnifiedFlight:
     def __init__(self, layout, limits=None):
-        self.taxi = Taxi(layout)
+        self.taxi = Taxi(layout, challenge=False)
         self.aircraft = self.taxi.aircraft
+        self.history = FlightHistory(self.aircraft)
         self.guidance = None
+        self.nav = Navigation(self)
         self.speed = 0.
         self.heading = self.aircraft.heading
         self.climb_rate = 0.
@@ -85,13 +89,19 @@ class UnifiedFlight:
             raise ValueError(f"Choose a value between {low:g} and {high:g}")
         if name == "speed" and self.mode == "Flight":
             value = max(40.,value)
+        if self.nav.active and (name == "heading" or (self.nav.approach and name != "speed")):
+            self.nav.disconnect()
         setattr(self,name,value)
         if self.guidance:
             self.guidance.select("altitude" if name == "target_altitude" else name,value)
-            self.heading,self.speed,self.climb_rate = self.guidance.heading,self.guidance.speed,self.guidance.climb_rate
-            self.target_altitude = self.guidance.altitude
+            self.sync_targets()
         elif name == "climb_rate" and value <= 0:
             self.target_altitude = None
+
+    def sync_targets(self):
+        g = self.guidance
+        self.heading, self.speed = g.heading, g.speed
+        self.climb_rate, self.target_altitude = g.climb_rate, g.altitude
 
     def sync_taxi(self):
         a = self.aircraft
@@ -105,7 +115,7 @@ class UnifiedFlight:
         a = self.aircraft
         if self.mode != "Flight" or a.altitude <= layout.elevation:
             return
-        replacement = Taxi(layout)
+        replacement = Taxi(layout, challenge=False)
         replacement.aircraft = a
         a.layout = layout
         a.icao = layout.icao
@@ -135,23 +145,26 @@ class UnifiedFlight:
         else:
             raise ValueError("Unknown aircraft control")
 
-    def restart(self):
+    def reset_ground_controls(self):
+        self.nav.disconnect("")
+        self.speed = self.climb_rate = 0.
+        self.target_altitude = None
         self.aircraft.altitude = self.aircraft.field_elevation
         self.aircraft.climb_rate = 0.
         self.guidance = None
-        self.taxi.restart()
         self.parking_brake_override=None
         self.mode = "Ground"
         self.update_mode()
 
+    def restart(self):
+        self.taxi.restart()
+        self.reset_ground_controls()
+        self.history.reset(self.aircraft)
+
     def reposition(self, x,y,tolerance):
-        self.aircraft.altitude = self.aircraft.field_elevation
-        self.aircraft.climb_rate = 0.
-        self.guidance = None
         if self.taxi.reposition(x,y,tolerance):
-            self.parking_brake_override=None
-            self.mode = "Ground"
-            self.update_mode()
+            self.reset_ground_controls()
+            self.history.relocate(self.aircraft)
             return True
         return False
 
@@ -159,10 +172,15 @@ class UnifiedFlight:
         if not math.isfinite(seconds) or seconds<0:
             raise ValueError("Expected finite nonnegative elapsed time")
         while seconds>1e-9:
-            step=min(.1,seconds)
+            until_sample = self.history.interval - (self.history.seconds - self.history.last_sample_time)
+            step=min(.1,seconds, max(1e-8, until_sample))
+            was_moving = self.aircraft.speed > 0 or self.aircraft.climb_rate != 0
             self._advance(step,forward,left,right)
             if self.parking_brake_override is not None:
                 self.aircraft.parking_brake=self.parking_brake_override
+            self.history.advance(step,self.aircraft)
+            if was_moving and self.aircraft.speed == 0 and self.aircraft.climb_rate == 0:
+                self.history.record(self.aircraft)
             seconds-=step
 
     def _advance(self, seconds, forward, left, right):
@@ -170,9 +188,17 @@ class UnifiedFlight:
         a = self.aircraft
         t = self.taxi
         if self.mode == "Flight":
+            if self.nav.active:
+                self.nav.update()
             self.guidance.advance(seconds)
+            self.sync_targets()
             self.sync_taxi()
             if self.guidance.ground_contact:
+                if self.nav.gs:
+                    self.heading = self.nav.approach.course
+                    self.parking_brake_override = None
+                    a.parking_brake = False
+                self.nav.disconnect("")
                 self.guidance = None
                 self.speed = 0.
                 self.climb_rate = 0.
@@ -195,7 +221,7 @@ class UnifiedFlight:
             if a.speed < 20:
                 a.heading = (a.heading + max(-30*seconds,min(30*seconds,error)))%360
             target = 0. if self.speed >= ROTATION_SPEED and abs(error)>5 and a.speed<20 else self.speed
-            a.speed += max(-7*seconds,min(self.takeoff_rate*seconds,target-a.speed))
+            a.speed += max(-BRAKING_RATE*seconds,min(self.takeoff_rate*seconds,target-a.speed))
             a.parking_brake = a.speed == 0
             a.advance(seconds)
             self.sync_taxi()
